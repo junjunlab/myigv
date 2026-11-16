@@ -116,6 +116,15 @@ public class SamReaderPool {
                 throw new RuntimeException(e);
             }
             resource = SamInputResource.of(uri);
+        } else if (isSftp(locator.getPath())) {
+            // java.net.URL has no handler for sftp, so the String overload of the factory is
+            // required here: it dispatches to IGVSeekableSftpStream.
+            String path = locator.getPath();
+            SeekableStream ss = IGVSeekableStreamFactory.getInstance().getStreamFor(path);
+            resource = requireIndex
+                    ? SamInputResource.of(bufferSize == 0 ? ss :
+                        IGVSeekableStreamFactory.getInstance().getBufferedStream(ss, bufferSize))
+                    : SamInputResource.of(new BufferedInputStream(ss, 512000));
         } else {
             URL url = HttpUtils.createURL(locator.getPath());
             if (requireIndex) {
@@ -141,7 +150,11 @@ public class SamReaderPool {
             } else {
                 // Don't use seekable stream for remoted indeces, can result in hundreds of http requests.
                 if(indexBytes == null) {
-                    indexBytes = HttpUtils.getInstance().getContentsAsBytes(HttpUtils.createURL(indexPath), null);
+                    if (isSftp(indexPath)) {
+                        indexBytes = readAllBytes(indexPath);
+                    } else {
+                        indexBytes = HttpUtils.getInstance().getContentsAsBytes(HttpUtils.createURL(indexPath), null);
+                    }
                 }
                 ByteArraySeekableStream stream = new ByteArraySeekableStream(indexBytes);
                 resource = resource.index(stream);
@@ -149,6 +162,47 @@ public class SamReaderPool {
         }
 
         return factory.open(resource);
+    }
+
+    /**
+     * java.net.URL has no URLStreamHandler for sftp, so sftp paths must go through the
+     * String overload of the seekable stream factory instead of being wrapped in a URL.
+     */
+    private static boolean isSftp(String path) {
+        return path != null && path.toLowerCase().startsWith("sftp:");
+    }
+
+    /**
+     * Read a remote index fully into memory over SFTP.  The HTTP helper cannot be used here:
+     * it starts by constructing a java.net.URL, which rejects the sftp protocol.
+     */
+    private static byte[] readAllBytes(String indexPath) throws IOException {
+        try (SeekableStream stream = IGVSeekableStreamFactory.getInstance().getStreamFor(indexPath)) {
+            long length = stream.length();
+            if (length < 0 || length > Integer.MAX_VALUE) {
+                throw new IOException("Unsupported index length: " + length);
+            }
+            byte[] bytes = new byte[(int) length];
+            stream.readFully(bytes);
+            return bytes;
+        } catch (IOException e) {
+            throw new DataLoadException("Error reading SFTP index " + indexPath + ": " + e.getMessage(), indexPath);
+        }
+    }
+
+    /**
+     * Existence check for a (possibly remote) index.  SFTP needs the seekable stream factory;
+     * every other protocol keeps its original code path.
+     */
+    private static boolean remoteResourceExists(String path) {
+        if (isSftp(path)) {
+            try (SeekableStream stream = IGVSeekableStreamFactory.getInstance().getStreamFor(path)) {
+                return stream.length() > 0;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+        return FileUtils.resourceExists(path);
     }
 
     /**
@@ -201,28 +255,28 @@ public class SamReaderPool {
                 // Try .bam.bai
                 indexPath = URLUtils.addExtension(pathOrURL, ".bai");
                 pathsTried.add(indexPath);
-                if (HttpUtils.getInstance().resourceAvailable(indexPath)) {
+                if (remoteResourceExists(indexPath)) {
                     return indexPath;
                 }
 
                 // Try .bai
                 indexPath = URLUtils.replaceExtension(pathOrURL, ".bam", ".bai");
                 pathsTried.add(indexPath);
-                if (HttpUtils.getInstance().resourceAvailable(indexPath)) {
+                if (remoteResourceExists(indexPath)) {
                     return indexPath;
                 }
 
                 // Try .bam.csi
                 indexPath = URLUtils.addExtension(pathOrURL, ".csi");
                 pathsTried.add(indexPath);
-                if (HttpUtils.getInstance().resourceAvailable(indexPath)) {
+                if (remoteResourceExists(indexPath)) {
                     return indexPath;
                 }
 
                 // Try .csi
                 indexPath = URLUtils.replaceExtension(pathOrURL, ".bam", ".csi");
                 pathsTried.add(indexPath);
-                if (HttpUtils.getInstance().resourceAvailable(indexPath)) {
+                if (remoteResourceExists(indexPath)) {
                     return indexPath;
                 }
             }
@@ -230,12 +284,12 @@ public class SamReaderPool {
             //  cram
             if (path.endsWith(".cram")) {
                 indexPath = URLUtils.addExtension(pathOrURL, ".crai");
-                if (FileUtils.resourceExists(indexPath)) {
+                if (remoteResourceExists(indexPath)) {
                     pathsTried.add(indexPath);
                     return indexPath;
                 } else {
                     indexPath = pathOrURL.substring(0, pathOrURL.length() - 5) + ".crai";
-                    if (FileUtils.resourceExists(indexPath)) {
+                    if (remoteResourceExists(indexPath)) {
                         return indexPath;
                     }
                 }
@@ -311,7 +365,7 @@ public class SamReaderPool {
 
         String defaultValue = pathOrURL + (pathOrURL.endsWith(".cram") ? ".crai" : ".bai");
         indexPath = MessageUtils.showInputDialog(buildIndexPrompt(pathOrURL, isLocalBam, defaultValue), defaultValue);
-        if (indexPath != null && FileUtils.resourceExists(indexPath)) {
+        if (indexPath != null && remoteResourceExists(indexPath)) {
             locator.setIndexPath(indexPath);
             return indexPath;
         }
