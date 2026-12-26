@@ -117,8 +117,13 @@ public class SearchTextField extends JTextField {
     }
 
     public void searchByLocus(final String searchText) {
+        searchByLocus(searchText, true);
+    }
+
+    void searchByLocus(final String searchText, boolean followInCircularView) {
         showingResolvedGenes = false;
         SearchCommand command = new SearchCommand(FrameManager.getDefaultFrame(), searchText);
+        command.setFollowInCircularView(followInCircularView);
         command.setGeneNameConsumer(this::setResolvedGeneText);
         LongRunningTask.submit(command);
     }
@@ -137,7 +142,7 @@ public class SearchTextField extends JTextField {
             // fragment and keep the list intact.  Do not search yet -- let the
             // user press Enter to run the whole multi-gene search.
             if (current.contains(",") || current.contains(";")) {
-                int idx = Math.max(current.lastIndexOf(','), current.lastIndexOf(';'));
+                int idx = SearchCommand.separateQueries(current).lastIndexOf(' ');
                 String newText = current.substring(0, idx + 1) + selected;
                 setText(newText);
                 setCaretPosition(newText.length());
@@ -151,7 +156,7 @@ public class SearchTextField extends JTextField {
         public boolean updateHints(Object context) {
             String text = (String) context;
             // For comma / semicolon separated lists, suggest based on the last fragment
-            String[] parts = text.split("[,;]");
+            String[] parts = SearchCommand.separateQueries(text).split("\\s+", -1);
             String last = parts[parts.length - 1].trim();
             if (last.length() <= 1) {
                 return false;

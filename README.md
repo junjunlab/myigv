@@ -1,5 +1,7 @@
 # myigv
 
+[1.0.4 使用说明及批量导出示例](CHANGELOG-1.0.4.md)
+
 [![Build](https://github.com/junjunlab/myigv/actions/workflows/gradle.yml/badge.svg)](https://github.com/junjunlab/myigv/actions/workflows/gradle.yml)
 [![Release](https://img.shields.io/github/v/release/junjunlab/myigv)](https://github.com/junjunlab/myigv/releases)
 [![Downloads](https://img.shields.io/github/downloads/junjunlab/myigv/total)](https://github.com/junjunlab/myigv/releases)
@@ -26,8 +28,8 @@ The guide documents only what myIGV adds on top of upstream IGV 2.19.8; for stoc
 
 Download the matching artifact from **Actions → Build** (or a **Release**):
 
-- Windows: run `myigv-1.0.3.exe`;
-- macOS: open `myigv-1.0.3.dmg` and drag myigv into Applications.
+- Windows: run `myigv-1.0.4.exe`;
+- macOS: open `myigv-1.0.4.dmg` and drag myigv into Applications.
 
 The installer bundles the Java runtime and offline annotations, so no separate Java install is needed.
 

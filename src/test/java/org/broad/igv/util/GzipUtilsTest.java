@@ -45,7 +45,7 @@ public class GzipUtilsTest {
     }
 
     @Test
-    public void testReusesExistingSibling() throws Exception {
+    public void testPreservesIndependentSibling() throws Exception {
         Path dir = Files.createTempDirectory("gzip-test");
         File gz = writeGzip(dir.resolve("genes.gtf.gz"), GTF);
         File plain = dir.resolve("genes.gtf").toFile();
@@ -55,7 +55,9 @@ public class GzipUtilsTest {
 
         String result = GzipUtils.decompressToSibling(gz.getAbsolutePath());
 
-        assertEquals(plain.getAbsolutePath(), result);
+        assertNotEquals(plain.getAbsolutePath(), result);
+        assertEquals(GTF, Files.readString(Path.of(result)));
+        assertEquals(result, GzipUtils.decompressToSibling(gz.getAbsolutePath()));
         assertEquals("PRE-EXISTING", new String(Files.readAllBytes(plain.toPath()), StandardCharsets.UTF_8));
     }
 

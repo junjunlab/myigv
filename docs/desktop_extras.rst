@@ -115,9 +115,8 @@ arc mode, shape and colour settings independently (session attribute
    :width: 100%
 
    Three stacked loop tracks comparing the circular, ellipse and Bézier arc
-   shapes.  The two parenthetical notes inside the panels are in Chinese (left
-   over from the verification script); the three shapes correspond to the
-   ``Circular arc`` / ``Ellipse arc`` / ``Bezier arc`` menu entries.
+   shapes.  The three panels correspond to the ``Circular arc`` /
+   ``Ellipse arc`` / ``Bezier arc`` menu entries.
 
 .. figure:: images/loop_prop_ellipse.png
    :alt: Proportional-height ellipse arcs over a linear baseline

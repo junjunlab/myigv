@@ -750,12 +750,28 @@ public class IGVMenuBar extends JMenuBar implements IGVEventObserver {
         rbHorizontal.setSelected(hOn && !cOn);
         rbCircular.setSelected(!hOn && cOn);
         rbBoth.setSelected(hOn && cOn);
+        cpView.addPropertyChangeListener("myigv.viewMode", event -> {
+            switch ((Integer) event.getNewValue()) {
+                case 1 -> rbHorizontal.setSelected(true);
+                case 2 -> rbCircular.setSelected(true);
+                case 3 -> rbBoth.setSelected(true);
+            }
+        });
         rbHorizontal.addActionListener(e -> igv.getContentPane().setViewMode(true, false));
         rbCircular.addActionListener(e -> igv.getContentPane().setViewMode(false, true));
         rbBoth.addActionListener(e -> igv.getContentPane().setViewMode(true, true));
         menuItems.add(rbHorizontal);
         menuItems.add(rbCircular);
         menuItems.add(rbBoth);
+        JMenuItem design = new JMenuItem("Figure Designer…");
+        design.addActionListener(e -> org.broad.igv.ui.panel.FigureDesigner.open(igv));
+        menuItems.add(design);
+        JMenuItem properties = new JMenuItem("Track properties…");
+        properties.addActionListener(e -> org.broad.igv.ui.panel.TrackPropertiesDialog.open(igv));
+        menuItems.add(properties);
+        JMenuItem performance = new JMenuItem("Performance…");
+        performance.addActionListener(e -> org.broad.igv.ui.panel.PerformanceSettings.show(igv.getMainFrame()));
+        menuItems.add(performance);
 
         menuItems.add(new JSeparator());
         menuItems.add(new HistoryMenu("Go to"));

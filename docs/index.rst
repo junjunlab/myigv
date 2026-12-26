@@ -19,11 +19,14 @@ heatmaps, ribbon links and labelled gene rings.
 
 .. note::
 
-   The installers published with **v1.0.2** correspond to an earlier revision
-   of the source tree (tag date 2026-11-10).  The Circular View chapters of
-   this guide describe the current source tree, which contains 78 further
-   commits.  To obtain every feature described here, build from source with
-   ``./gradlew createDist`` (see :doc:`installation`) or use a current build.
+   This guide describes **myIGV 1.0.4** and matches the 1.0.4 source tree.
+   Installers and portable packages built from that source (the Windows
+   ``.exe``, the macOS ``.dmg`` and the ZIP archives) contain every feature
+   described here.  Installers from older releases such as 1.0.2 or 1.0.3 do
+   not contain the 1.0.4 additions (Figure Designer, Track properties,
+   autosave recovery, and the 1.0.4 Circular View changes); to obtain them,
+   build from source with ``./gradlew createDist`` (see :doc:`installation`)
+   or use a 1.0.4 build.
 
 Where to start
 --------------
@@ -36,6 +39,8 @@ Where to start
      - Read
    * - See the complete list of additions over upstream IGV
      - :doc:`whats_new`
+   * - See what version 1.0.4 adds over 1.0.3
+     - :doc:`whats_new_1_0_4`
    * - Install myIGV and launch it
      - :doc:`installation`
    * - Work offline, or understand why sequence still needs the network
@@ -43,7 +48,7 @@ Where to start
    * - Stop sorting/indexing files by hand
      - :doc:`auto_indexing`
    * - Search several genes at once, or search against your own GTF
-     - :doc:`search`
+     - :doc:`gene_search`
    * - Load ``.hic`` / ``.cool`` / ``.mcool`` / ``.h5`` contact matrices
      - :doc:`hic`
    * - Use Ctrl+wheel zoom, Y-axis labels, per-panel group autoscale
@@ -69,6 +74,7 @@ Document map
    :caption: Getting started
 
    whats_new
+   whats_new_1_0_4
    installation
 
 .. toctree::
@@ -77,7 +83,7 @@ Document map
 
    offline_resources
    auto_indexing
-   search
+   gene_search
    hic
    view_interactions
    desktop_extras

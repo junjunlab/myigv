@@ -30,6 +30,7 @@ import org.broad.igv.bedpe.BedPEFeature;
 import org.broad.igv.bedpe.InteractionTrack;
 import org.broad.igv.ui.commandbar.IGVCommandBar;
 import org.broad.igv.ui.panel.CircularExporter;
+import org.broad.igv.ui.panel.CircularProject;
 import org.broad.igv.ui.panel.CircularViewPanel;
 import org.broad.igv.ui.panel.MainPanel;
 import org.broad.igv.ui.panel.TrackPanel;
@@ -85,6 +86,8 @@ public class IGVContentPane extends JPanel {
     private Component currentCenter;
     private boolean showHorizontalView = true;
     private boolean showCircularView = false;
+    private boolean circularUsed;
+    private JComponent circularToolbar;
 
     private IGV igv;
 
@@ -149,7 +152,7 @@ public class IGVContentPane extends JPanel {
         circularPanel = new JPanel(new BorderLayout());
         circularPanel.setBorder(BorderFactory.createTitledBorder("Circular View"));
         // Parameter toolbar at the top of the circular view panel (ticks / labels / spacing).
-        circularPanel.add(buildCircularToolbar(circularDrawingArea), BorderLayout.NORTH);
+        rebuildCircularToolbar();
         circularPanel.add(circularSplit, BorderLayout.CENTER);
 
         updateViewLayout();
@@ -168,7 +171,8 @@ public class IGVContentPane extends JPanel {
                 // igv.getAllTracks() would never match once a track is hidden (e.g. a BED owned by
                 // a Hi-C domain overlay) and would rebuild the whole ring every 2 seconds.
                 java.util.List<Track> now = circularColumnTracks();
-                if (now.size() != dataColumnTracks.size()) refreshDataColumn();
+                if (now.size() != dataColumnTracks.size() || !new java.util.HashSet<>(dataColumnTracks).containsAll(now))
+                    refreshDataColumn();
             } catch (Throwable ignore) { }
         });
         trackSync.setRepeats(true);
@@ -233,9 +237,11 @@ public class IGVContentPane extends JPanel {
      */
     public void setViewMode(boolean horizontal, boolean circular) {
         if (!horizontal && !circular) horizontal = true;   // at least one view must stay visible
+        int oldMode = (showHorizontalView ? 1 : 0) | (showCircularView ? 2 : 0);
         this.showHorizontalView = horizontal;
         this.showCircularView = circular;
         updateViewLayout();
+        firePropertyChange("myigv.viewMode", oldMode, (horizontal ? 1 : 0) | (circular ? 2 : 0));
     }
 
     /**
@@ -246,6 +252,7 @@ public class IGVContentPane extends JPanel {
      *  - neither -> fall back to horizontal so the window is not empty
      */
     public void updateViewLayout() {
+        if (showCircularView) circularUsed = true;
         if (currentCenter != null) {
             remove(currentCenter);
         }
@@ -296,6 +303,63 @@ public class IGVContentPane extends JPanel {
      * Parameter toolbar at the top of the Circular View panel: quick tick/label controls
      * plus a full "Circular View Settings…" dialog.
      */
+    private void rebuildCircularToolbar() {
+        if (circularToolbar != null) circularPanel.remove(circularToolbar);
+        circularToolbar = buildCircularToolbar(circularDrawingArea);
+        circularPanel.add(circularToolbar, BorderLayout.NORTH);
+        circularPanel.revalidate();
+        circularPanel.repaint();
+    }
+
+    public void appendCircularSession(org.w3c.dom.Element root, java.util.Map<Track,String> refs) {
+        if (!circularUsed && circularDrawingArea.getLayers().isEmpty()) return;
+        // A track may have arrived since the last refresh. Preserve the order users chose.
+        List<Object> rows = new ArrayList<>(dataColumnRows);
+        rows.addAll(outsideColumnRows);
+        for (Track track : circularColumnTracks()) if (!rows.contains(track)) rows.add(track);
+        for (var layer : circularDrawingArea.getLayers()) if (!rows.contains(layer)) rows.add(layer);
+        var state = CircularProject.capture(circularDrawingArea, rows, false, refs);
+        state.horizontal = showHorizontalView;
+        state.circular = showCircularView;
+        state.appendTo(root);
+    }
+
+    public void showCircularLocus(String chr, double start, double end) {
+        circularDrawingArea.showLocus(chr, start, end);
+    }
+
+    public void resetCircularSession() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(this::resetCircularSession);
+            return;
+        }
+        circularDrawingArea.clearSessionState();
+        dataColumnRows.clear();
+        outsideColumnRows.clear();
+        dataColumnTracks.clear();
+        circularUsed = showCircularView;
+        refreshDataColumn();
+        rebuildCircularToolbar();
+    }
+
+    public void restoreCircularSession(CircularProject project, java.util.Map<String,Track> tracks) {
+        Runnable apply = () -> {
+            try {
+                var missing = project.restore(circularDrawingArea, dataColumnRows, outsideColumnRows, tracks);
+                circularUsed = true;
+                refreshDataColumn();
+                rebuildCircularToolbar();
+                setViewMode(project.horizontal, project.circular);
+                if (!missing.isEmpty()) org.broad.igv.ui.util.MessageUtils.showMessage(
+                        "Circular view: " + missing.size() + " track(s) unavailable. Check the session resources.");
+            } catch (Exception ex) {
+                org.broad.igv.ui.util.MessageUtils.showMessage("Cannot restore circular view: " + ex.getMessage());
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) apply.run();
+        else SwingUtilities.invokeLater(apply);
+    }
+
     private JComponent buildCircularToolbar(CircularViewPanel panel) {
         CircularViewPanel.CircularSettings s = panel.getSettings();
         JToolBar bar = new JToolBar();
@@ -520,6 +584,47 @@ public class IGVContentPane extends JPanel {
         impHint.setEnabled(false);
         importMenu.add(impHint);
         importBtn.addActionListener(e -> importMenu.show(importBtn, 0, importBtn.getHeight()));
+        JButton project = new JButton("Project ▾");
+        JPopupMenu projectMenu = new JPopupMenu();
+        projectMenu.add(new org.broad.igv.ui.action.OpenSessionMenuAction("Open complete session…", -1, igv));
+        projectMenu.add(new org.broad.igv.ui.action.SaveSessionMenuAction("Save complete session…", -1, igv));
+        projectMenu.add(new org.broad.igv.ui.util.AutosaveMenu());
+        projectMenu.addSeparator();
+        projectMenu.add("Open project or template…").addActionListener(e ->
+                org.broad.igv.ui.panel.CircularProject.choose(panel, dataColumnRows, outsideColumnRows, () -> { refreshDataColumn(); rebuildCircularToolbar(); }, false, false));
+        projectMenu.add("Save circular project…").addActionListener(e ->
+                org.broad.igv.ui.panel.CircularProject.choose(panel, dataColumnRows, outsideColumnRows, this::refreshDataColumn, true, false));
+        projectMenu.add("Save style template…").addActionListener(e ->
+                org.broad.igv.ui.panel.CircularProject.choose(panel, dataColumnRows, outsideColumnRows, this::refreshDataColumn, true, true));
+        projectMenu.addSeparator();
+        projectMenu.add("Layers and legends…").addActionListener(e -> {
+            refreshDataColumn();
+            var rows = new ArrayList<>(dataColumnRows);
+            rows.addAll(outsideColumnRows);
+            if (org.broad.igv.ui.panel.RingLayerEditor.edit(panel,rows)) {
+                refreshDataColumn();
+                panel.refresh();
+            }
+        });
+        projectMenu.add("Reload circular data").addActionListener(e -> panel.refreshSources());
+        projectMenu.add("Layout and scales…").addActionListener(e -> {
+            JPanel form = new JPanel(new GridLayout(0, 2, 8, 8));
+            JTextField title = new JTextField(s.centerTitle, 24);
+            JTextField order = new JTextField(s.chromosomeOrder);
+            JCheckBox independent = new JCheckBox("Independent per sector", s.independentHiC);
+            JSpinner gap = new JSpinner(new SpinnerNumberModel(s.gapDeg,0d,360d,0.1d));
+            form.add(new JLabel("Center title")); form.add(title);
+            form.add(new JLabel("Chromosomes first (comma list)")); form.add(order);
+            form.add(new JLabel("Sector gap in degrees")); form.add(gap);
+            form.add(new JLabel("Hi-C colors")); form.add(independent);
+            if (JOptionPane.showConfirmDialog(panel,form,"Circular layout",JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) {
+                s.centerTitle = title.getText().trim(); s.chromosomeOrder = order.getText().trim();
+                s.independentHiC = independent.isSelected(); s.gapDeg = ((Number)gap.getValue()).doubleValue();
+                panel.refresh();
+            }
+        });
+        project.addActionListener(e -> projectMenu.show(project,0,project.getHeight()));
+        bar.add(project);
         bar.add(importBtn);
 
         options.addActionListener(e -> menu.show(options, 0, options.getHeight()));
@@ -1184,7 +1289,7 @@ public class IGVContentPane extends JPanel {
         @Override
         protected Transferable createTransferable(JComponent c) {
             draggedIndex = list.getSelectedIndex();
-            if (draggedIndex < 0) return null;
+            if (draggedIndex < 0 || (rows.get(draggedIndex) instanceof CircularViewPanel.CircularLayer l && l.locked)) return null;
             return new Transferable() {
                 @Override
                 public DataFlavor[] getTransferDataFlavors() {
@@ -1572,7 +1677,7 @@ public class IGVContentPane extends JPanel {
             if (si < 0 || si >= rows.size()) continue;
             Object o = rows.get(si);
             if (o instanceof CircularViewPanel.CircularLayer) {
-                layerSel.add((CircularViewPanel.CircularLayer) o);
+                if (!((CircularViewPanel.CircularLayer)o).locked) layerSel.add((CircularViewPanel.CircularLayer) o);
             } else if (o instanceof Track) {
                 trackSel.add((Track) o);
             }
@@ -1603,6 +1708,37 @@ public class IGVContentPane extends JPanel {
                 : layer.kind == CircularViewPanel.CircularLayer.Kind.HIST ? "histogram"
                 : layer.kind == CircularViewPanel.CircularLayer.Kind.RECT ? "rectangles" : "";
 
+        menu.add(linkCheck("Locked", layer.locked, v -> layer.locked = v));
+        menu.add("Duplicate").addActionListener(ev -> { circularDrawingArea.duplicateLayer(layer); refreshDataColumn(); });
+        if (layer.locked) { menu.show(list,e.getX(),e.getY()); return; }
+        menu.add("Rename…").addActionListener(ev -> {
+            String name = JOptionPane.showInputDialog(this, "Layer name", layer.name);
+            if (name != null && !name.isBlank()) { layer.name = name.trim(); refreshDataColumn(); }
+        });
+        if (layer.kind == CircularViewPanel.CircularLayer.Kind.LINKS) {
+            menu.add("Filter links…").addActionListener(ev -> {
+                JPanel fields = new JPanel(new GridLayout(0,2,8,8));
+                JTextField score = new JTextField(layer.minimumScore == -Double.MAX_VALUE ? "" : String.valueOf(layer.minimumScore));
+                JTextField min = new JTextField(String.valueOf(layer.minimumDistance));
+                JTextField max = new JTextField(layer.maximumDistance == Long.MAX_VALUE ? "" : String.valueOf(layer.maximumDistance));
+                fields.add(new JLabel("Minimum score")); fields.add(score);
+                fields.add(new JLabel("Min. cis distance (bp)")); fields.add(min);
+                fields.add(new JLabel("Max. cis distance (bp)")); fields.add(max);
+                if (JOptionPane.showConfirmDialog(this, fields, "Filter links", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+                try {
+                    double value = score.getText().isBlank() ? -Double.MAX_VALUE : Double.parseDouble(score.getText());
+                    long lo = Long.parseLong(min.getText()), hi = max.getText().isBlank() ? Long.MAX_VALUE : Long.parseLong(max.getText());
+                    if (lo < 0 || hi < lo || !Double.isFinite(value)) throw new NumberFormatException();
+                    layer.minimumScore = value; layer.minimumDistance = lo; layer.maximumDistance = hi;
+                    circularDrawingArea.refresh();
+                } catch (NumberFormatException err) { JOptionPane.showMessageDialog(this,"Check score and distance limits."); }
+            });
+            menu.add("Override link color…").addActionListener(ev -> {
+                Color color = JColorChooser.showDialog(this,"Link color",layer.overrideColor);
+                if (color != null) { layer.overrideColor = color; circularDrawingArea.refresh(); }
+            });
+            menu.add("Use original colors").addActionListener(ev -> { layer.overrideColor = null; circularDrawingArea.refresh(); });
+        }
         String showLabel = heat ? "Show heatmap"
                 : labels ? "Show labels"
                 : iv ? "Show " + kn : "Show this links layer";
@@ -1688,7 +1824,7 @@ public class IGVContentPane extends JPanel {
             // keep its config out of featureCfgs / dataCfgs so no unrelated items leak in.
             if (t instanceof HiCTrack) {
                 HiCTrack hic = (HiCTrack) t;
-                CircularViewPanel.TrackRingConfig hc = circularDrawingArea.getRingConfig(t.getName());
+                CircularViewPanel.TrackRingConfig hc = circularDrawingArea.getRingConfig(t);
                 cfgs.add(hc);
                 hicCfgs.add(hc);
                 ringNames.add(t.getName());
@@ -1700,7 +1836,7 @@ public class IGVContentPane extends JPanel {
             // list (e.g. the reference sequence) have no ring band, so they get no ring options.
             if (!(t instanceof FeatureTrack) && !(t instanceof DataTrack)) continue;
             CircularViewPanel.TrackRingConfig c =
-                    circularDrawingArea.getRingConfig(t.getName());
+                    circularDrawingArea.getRingConfig(t);
             cfgs.add(c);
             ringNames.add(t.getName());
             ringTracksSel.add(t);
@@ -1857,7 +1993,7 @@ public class IGVContentPane extends JPanel {
             menu.addSeparator();
             for (HiCTrack hic : hicTracks) {
                 final CircularViewPanel.TrackRingConfig hc =
-                        circularDrawingArea.getRingConfig(hic.getName());
+                        circularDrawingArea.getRingConfig(hic);
                 JMenuItem hicHeight = new JMenuItem("Hi-C ring height… (" + hc.hicHeightPx + " px)");
                 hicHeight.addActionListener(a -> {
                     String v = JOptionPane.showInputDialog(this, "Hi-C ring height (pixels):", hc.hicHeightPx);
@@ -1865,7 +2001,7 @@ public class IGVContentPane extends JPanel {
                         try {
                             int nh = Math.max(8, Integer.parseInt(v.trim()));
                             for (HiCTrack h : hicTracks) {
-                                circularDrawingArea.getRingConfig(h.getName()).hicHeightPx = nh;
+                                circularDrawingArea.getRingConfig(h).hicHeightPx = nh;
                             }
                             circularDrawingArea.invalidateRing();
                         } catch (NumberFormatException ignore) { }

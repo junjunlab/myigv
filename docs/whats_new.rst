@@ -6,6 +6,41 @@ table below lists the additions, and the second table lists the Circular View
 work that is newer still.  This is the scope of this guide: stock IGV features
 are not documented here.
 
+New in 1.0.4
+------------
+
+Version 1.0.4 adds a new group of tools on top of the 1.0.3 feature set.
+The highlights:
+
+* **Figure Designer** (``View → Figure Designer…``): assemble publication
+  panels from genes or intervals, with 85 mm and 180 mm presets, panel
+  letters, genomic axes and PNG / transparent PNG / TIFF / SVG / PDF output;
+  the same engine runs from the command line for batch export.
+* **Bulk track editing** (``View → Track properties…``): rename, recolour,
+  resize and rescale many tracks at once, with ``{n}`` / ``{name}`` patterns
+  and Undo / Redo.
+* **Signal and Hi-C comparison in figures**: stacked signal operations
+  (sum, difference, ratio, log ratio, mean, SD / SEM), ``Signal bins``,
+  ordered ``Signal colors``, Hi-C ``SPLIT`` / difference / ratio and a
+  multi-replicate ``MEAN`` on a common resolution.
+* **Circular View projects and legends**: ``Project ▾ → Layers and legends…``
+  for per-layer visibility, lock, rename and legend position; one session
+  XML now carries the circular layers, styles, zoom, windows and view mode;
+  moved files can be relinked when the session is opened.
+* **Autosave and crash recovery** (``File → Autosaved Sessions``): timed
+  backups, a save-on-exit checkpoint and optional restore of the most recent
+  complete backup at startup.
+* **Search and cache refinements**: a candidate picker for same-name genes,
+  a shared start rule for circular and linear intervals, and a separate
+  ``derived`` cache (``-Dmyigv.cache=<directory>``).
+* **Performance settings** (``View → Performance…``): per-installation cache
+  sizes, SFTP read-ahead, read workers and circular signal quality, applied
+  at restart.
+* **Sashimi junction label controls**: arc width, count label size and a
+  minimum depth for junction count labels.
+
+See :doc:`whats_new_1_0_4` for the complete, section-by-section description.
+
 Feature overview
 ----------------
 
@@ -20,19 +55,19 @@ Feature overview
    * - 1
      - Offline annotation pack
      - IGV downloads hosted-genome and annotation resources on first use. myIGV
-       ships 119 of them (~86 MB) inside the installer and maps the URLs to
+       ships 123 entries (~102 MB) inside the installer and maps the URLs to
        local files. Reference sequence is deliberately still fetched online.
      - :doc:`offline_resources`
    * - 2
      - Multi-gene faceted search
      - The search box accepts comma/semicolon separated genes and loci and
        turns them into one Gene List with a panel per gene.
-     - :doc:`search`
+     - :doc:`gene_search`
    * - 3
      - GTF/GFF as a search source
      - A dropdown next to the search box restricts candidate and committed
        searches to the gene names in a loaded GTF/GFF/GFF3/GVF track.
-     - :doc:`search`
+     - :doc:`gene_search`
    * - 4
      - Automatic sorting and indexing
      - IGV asks you to sort and index GTF/FASTA and to supply a BAM index.
@@ -42,12 +77,12 @@ Feature overview
      - Canonical gene name in the search box
      - IGV replaces the searched text with coordinates after a jump. myIGV keeps
        the resolved gene name so you can append ``,GENE2``.
-     - :doc:`search`
+     - :doc:`gene_search`
    * - 6
      - No "long solid bar" in GTF tracks
      - Structure-less ``gene`` container records are skipped so real transcript
        models (exon blocks, intron lines, strand arrows) stay visible.
-     - :doc:`search`
+     - :doc:`gene_search`
    * - 7
      - Per-panel Group Autoscale
      - Group Autoscale is computed per gene-list facet instead of across the
@@ -113,6 +148,30 @@ Feature overview
      - ``-Dmyigv.dir`` keeps myIGV's preferences and caches out of the system
        IGV ``~/.igv`` directory.
      - :doc:`offline_resources`
+   * - 19
+     - Figure Designer and batch export
+     - A separate figure workspace builds publication panels from selected
+       tracks and one region per line (or BED), with paper presets, panel
+       letters, genomic axes and PNG / transparent PNG / TIFF / SVG / PDF
+       output, in the GUI or from the command line.
+     - :doc:`whats_new_1_0_4`
+   * - 20
+     - Track properties bulk editor
+     - One dialog renames, recolours, resizes and rescales a multi-selection
+       of tracks, with ``{n}`` / ``{name}`` patterns, cyclic colour sequences,
+       copy-style and Undo / Redo.
+     - :doc:`whats_new_1_0_4`
+   * - 21
+     - Timed autosave and crash recovery
+     - Session snapshots on a timer, a save-on-exit checkpoint, and an
+       optional startup restore of the most recent complete backup.
+     - :doc:`whats_new_1_0_4`
+   * - 22
+     - Figure comparison and signal operations
+     - Stacked signals combine by sum, difference, ratio, log ratio, mean,
+       median, SD or SEM; Hi-C matrices compare as SPLIT, difference, ratio,
+       log ratio or a multi-replicate MEAN.
+     - :doc:`whats_new_1_0_4`
 
 Circular View additions
 -----------------------

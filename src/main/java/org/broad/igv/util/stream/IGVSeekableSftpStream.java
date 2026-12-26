@@ -38,7 +38,7 @@ public class IGVSeekableSftpStream extends SeekableStream {
     private static final int BLOCK_SIZE = 1 << 20;
 
     /** Per-stream cache ceiling. 32 blocks is 32 MB, enough for a screenful plus margins. */
-    private static final int MAX_BLOCKS = 32;
+    private static final int MAX_BLOCKS = org.broad.igv.ui.panel.PerformanceSettings.SFTP_MB;
 
     /**
      * How many following blocks to pull ahead of the one just read. Sequential access (HDF5
@@ -46,7 +46,7 @@ public class IGVSeekableSftpStream extends SeekableStream {
      * inflates / decodes the current block, the prefetcher fetches the next ones on a channel of
      * its own so it never waits on the reader.
      */
-    private static final int PREFETCH_AHEAD = 2;
+    private static final int PREFETCH_AHEAD = org.broad.igv.ui.panel.PerformanceSettings.PREFETCH;
 
     /** Single daemon thread shared by every SFTP stream for background block fetches. */
     private static final ExecutorService PREFETCH = Executors.newSingleThreadExecutor(r -> {
@@ -62,6 +62,11 @@ public class IGVSeekableSftpStream extends SeekableStream {
     private final Set<Long> prefetching = Collections.synchronizedSet(new LinkedHashSet<>());
 
     private volatile boolean closed;
+    private volatile long generation;
+    private long modified;
+    private long hits, misses;
+    public synchronized long cacheHits() { return hits; }
+    public synchronized long cacheMisses() { return misses; }
 
     private final String source;
     private final String host;
@@ -106,6 +111,8 @@ public class IGVSeekableSftpStream extends SeekableStream {
 
     @Override
     public synchronized void seek(long position) {
+        if (position < 0) throw new IllegalArgumentException("Negative file position");
+        if (Math.abs(position-this.position) > (PREFETCH_AHEAD+1L)*BLOCK_SIZE) generation++;
         this.position = position;
     }
 
@@ -131,6 +138,7 @@ public class IGVSeekableSftpStream extends SeekableStream {
 
     @Override
     public synchronized int read(byte[] buffer, int offset, int len) throws IOException {
+        if (closed) throw new IOException("Stream closed");
         if (offset < 0 || len < 0 || offset + len > buffer.length) {
             throw new IndexOutOfBoundsException();
         }
@@ -163,22 +171,45 @@ public class IGVSeekableSftpStream extends SeekableStream {
         synchronized (blocks) {
             byte[] cached = blocks.get(blockIndex);
             if (cached != null) {
+                hits++;
                 return cached;
             }
         }
-        byte[] data = fetchBlock(blockIndex, channel());
+        misses++;
+        byte[] data;
+        try {
+            data = fetchBlock(blockIndex, channel());
+        } catch (IOException first) {
+            if (channel != null) channel.disconnect();
+            channel = null;
+            generation++;
+            try {
+                var info = channel().stat(path);
+                if (info.getSize() != length || info.getMTime() != modified) {
+                    close();
+                    throw new IOException("Remote file changed. Reload " + path);
+                }
+                data = fetchBlock(blockIndex, channel());
+            } catch (Exception retry) {
+                IOException failure = new IOException("Cannot resume " + path + ": " + retry.getMessage(), retry);
+                failure.addSuppressed(first);
+                throw failure;
+            }
+        }
         synchronized (blocks) {
             blocks.put(blockIndex, data);
         }
-        schedulePrefetch(blockIndex + 1);
-        schedulePrefetch(blockIndex + 2);
+        for (int i=1; i<=PREFETCH_AHEAD; i++) schedulePrefetch(blockIndex+i);
         return data;
     }
 
     private byte[] fetchBlock(long blockIndex, ChannelSftp ch) throws IOException {
         final long start = blockIndex * BLOCK_SIZE;
         try (InputStream in = ch.get(path, null, start)) {
-            return in.readNBytes(BLOCK_SIZE);
+            int expected = (int)Math.min(length-start, BLOCK_SIZE);
+            byte[] bytes = in.readNBytes(expected);
+            if (bytes.length != expected) throw new java.io.EOFException("Short SFTP read at " + start);
+            return bytes;
         } catch (Exception e) {
             throw new IOException("SFTP read failed at " + start + " of " + path
                     + ": " + e.getMessage(), e);
@@ -196,11 +227,13 @@ public class IGVSeekableSftpStream extends SeekableStream {
             }
             prefetching.add(blockIndex);
         }
+        long active = generation;
         PREFETCH.submit(() -> {
             try {
+                if (active != generation || closed) return;
                 byte[] data = fetchBlock(blockIndex, prefetchChannel());
                 synchronized (blocks) {
-                    if (!blocks.containsKey(blockIndex)) {
+                    if (!closed && generation == active && !blocks.containsKey(blockIndex)) {
                         blocks.put(blockIndex, data);
                     }
                 }
@@ -215,6 +248,7 @@ public class IGVSeekableSftpStream extends SeekableStream {
     }
 
     private synchronized ChannelSftp prefetchChannel() throws IOException {
+        if (closed) throw new IOException("Stream closed");
         if (prefetchChannel == null || !prefetchChannel.isConnected()) {
             Session session = SshSessionManager.get(host, port, user);
             if (session == null) {
@@ -232,7 +266,8 @@ public class IGVSeekableSftpStream extends SeekableStream {
 
     private long statLength() throws IOException {
         try {
-            SftpATTRS attrs = channel().lstat(path);
+            SftpATTRS attrs = channel().stat(path);
+            modified = attrs.getMTime();
             return attrs.getSize();
         } catch (Exception e) {
             throw new IOException("Cannot stat " + path + " on " + host + ": "
@@ -260,7 +295,8 @@ public class IGVSeekableSftpStream extends SeekableStream {
     @Override
     public synchronized void close() throws IOException {
         closed = true;
-        blocks.clear();
+        generation++;
+        synchronized (blocks) { blocks.clear(); }
         prefetching.clear();
         if (prefetchChannel != null) {
             try {
@@ -278,7 +314,7 @@ public class IGVSeekableSftpStream extends SeekableStream {
 
     @Override
     public int read() throws IOException {
-        throw new UnsupportedOperationException(
-                "read() is not supported on IGVSeekableSftpStream. Must read in blocks.");
+        byte[] one = new byte[1];
+        return read(one, 0, 1) < 0 ? -1 : one[0] & 255;
     }
 }

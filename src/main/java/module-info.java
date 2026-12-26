@@ -39,6 +39,8 @@ module org.igv {
     exports org.broad.igv.util.ssh;
 
     // Gson builds SshCredentialStore's wrapper and SshProfile by reflection.
+    opens org.broad.igv.ui.panel to com.google.gson;
+    opens org.broad.igv.hic to com.google.gson;
     opens org.broad.igv.util.ssh to com.google.gson;
     exports org.broad.igv.util.blat;
     exports org.broad.igv.util.extview;

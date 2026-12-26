@@ -486,6 +486,24 @@ public class SashimiPlot extends JFrame implements IGVEventObserver {
             menu.add(minJunctionCoverageItem);
             menu.add(maxJunctionCoverageRange);
             menu.add(colorItem);
+            JMenuItem appearance = new JMenuItem("Junction width and count labels…");
+            appearance.addActionListener(event -> {
+                javax.swing.JSpinner width = new javax.swing.JSpinner(new javax.swing.SpinnerNumberModel(
+                        (double)SashimiJunctionRenderer.arcWidth, 0.25, 24.0, 0.25));
+                javax.swing.JSpinner font = new javax.swing.JSpinner(new javax.swing.SpinnerNumberModel(
+                        SashimiJunctionRenderer.countFont, 6, 72, 1));
+                javax.swing.JSpinner minimum = new javax.swing.JSpinner(new javax.swing.SpinnerNumberModel(
+                        SashimiJunctionRenderer.labelMinimum, 0, Integer.MAX_VALUE, 1));
+                Object[] form = {"Maximum arc width",width,"Count label size",font,"Label counts at or above",minimum};
+                if (javax.swing.JOptionPane.showConfirmDialog(SashimiPlot.this, form,
+                        "Sashimi style • all plots", javax.swing.JOptionPane.OK_CANCEL_OPTION) == 0) {
+                    SashimiJunctionRenderer.arcWidth = ((Number)width.getValue()).floatValue();
+                    SashimiJunctionRenderer.countFont = (Integer)font.getValue();
+                    SashimiJunctionRenderer.labelMinimum = (Integer)minimum.getValue();
+                    SashimiPlot.this.repaint();
+                }
+            });
+            menu.add(appearance);
 
             // Coverage data  -- applies to all plots
             menu.add(showCoverageData);

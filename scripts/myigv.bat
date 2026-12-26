@@ -1,23 +1,15 @@
+@echo off
 setlocal
-::Get the current batch file's short path
-for %%x in (%0) do set BatchPath=%%~dpsx
-for %%x in (%BatchPath%) do set BatchPath=%%~dpsx
+set "DIST=%~dp0"
+set "JAVA_CMD=java.exe"
+if exist "%DIST%..\jdk-21\bin\java.exe" if exist "%DIST%..\gradlew.bat" set "JAVA_CMD=%DIST%..\jdk-21\bin\java.exe"
+if exist "%DIST%jdk-21\bin\javaw.exe" set "JAVA_CMD=%DIST%jdk-21\bin\javaw.exe"
 
-if exist %BatchPath%\jdk-21 (
-  echo "Using bundled JDK."
-  set JAVA_HOME=%BatchPath%\jdk-21
-  set JAVA_CMD=%BatchPath%\jdk-21\bin\javaw
-) else (
-  echo "Using system JDK."
-  set JAVA_CMD=java
-)
-
-::-Xmx8g indicates 8 gb of memory.
+::-Xmx4g indicates 4 gb of memory.
 ::To adjust this (or other Java options), edit the "%USERPROFILE%\.igv\java_arguments" 
 ::file.  For more info, see the README at 
 ::https://raw.githubusercontent.com/igvteam/igv/master/scripts/readme.txt 
-if exist "%USERPROFILE%\.igv\java_arguments" (
-  start %JAVA_CMD% -showversion --module-path=lib -Xmx8g -Dproduction=true @igv.args -Djava.net.preferIPv4Stack=true -Dsun.java2d.noddraw=true -Djava.net.useSystemProxies=true @"%USERPROFILE%\.igv\java_arguments" --module=org.igv/org.broad.igv.ui.Main
-) else (
-  start %JAVA_CMD% -showversion --module-path=lib -Xmx8g -Dproduction=true @igv.args -Djava.net.preferIPv4Stack=true -Dsun.java2d.noddraw=true -Djava.net.useSystemProxies=true --module=org.igv/org.broad.igv.ui.Main
-)
+set "EXTRA="
+if exist "%USERPROFILE%\.igv\java_arguments" set EXTRA=@"%USERPROFILE%\.igv\java_arguments"
+start "" "%JAVA_CMD%" -showversion --module-path="%DIST%lib" -Xmx4g -Dproduction=true -Dmyigv.dir="%DIST%myigv_data" @"%DIST%igv.args" -Djava.net.preferIPv4Stack=true -Dsun.java2d.noddraw=true -Djava.net.useSystemProxies=true %EXTRA% --module=org.igv/org.broad.igv.ui.Main %*
+endlocal

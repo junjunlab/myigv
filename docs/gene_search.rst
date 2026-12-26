@@ -137,7 +137,9 @@ containers with ``hasExons() == false`` after merging.
    :width: 100%
 
    Linear gene models now show exon blocks and intron lines without the
-   overlying solid ``gene`` bar.
+   overlying solid ``gene`` bar — here two real hg38 RefSeq genes,
+   ``CASC11`` (minus strand) and ``MYC`` (plus strand), over
+   chr8:127,698,000–127,746,000.
 
 .. tip::
 

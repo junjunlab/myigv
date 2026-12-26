@@ -60,6 +60,7 @@ import org.broad.igv.ui.panel.TrackPanel;
 import org.broad.igv.ui.panel.TrackPanelScrollPane;
 import org.broad.igv.ui.util.MessageUtils;
 import org.broad.igv.util.*;
+import org.broad.igv.ui.panel.CircularProject;
 import org.broad.igv.util.FilterElement.BooleanOperator;
 import org.broad.igv.util.FilterElement.Operator;
 import org.broad.igv.util.collections.CollUtils;
@@ -108,6 +109,7 @@ public class IGVSessionReader implements SessionReader {
     private final Set<String> erroredResources = Collections.synchronizedSet(new HashSet<>());
 
     private boolean hasTrackElments;
+    private final Map<String,Track> circularTracks = new LinkedHashMap<>();
 
     static {
         attributeSynonymMap.put("DATA FILE", "DATA SET");
@@ -147,9 +149,21 @@ public class IGVSessionReader implements SessionReader {
             nodes = document.getElementsByTagName(SessionElement.GLOBAL);
         }
         Node rootNode = nodes.item(0);
+        circularTracks.clear();
+        CircularProject circular;
+        try {
+            circular = CircularProject.fromSession((Element) rootNode);
+            if (circular != null) SessionRelocation.prompt((Element)rootNode, sessionPath, igv.getMainFrame());
+        } catch (java.io.IOException ex) {
+            throw new IllegalArgumentException("Invalid circular session: " + ex.getMessage(), ex);
+        }
 
         // Walk tree processing all nodes, starting with the root
         processRootNode(session, rootNode, sessionPath);
+        if (circular != null && rootNode instanceof Element) {
+            // Ref -> track mapping needs the complete allTracks index, so resolve it after the walk.
+            mapCircularTracks((Element) rootNode, sessionPath);
+        }
 
         processCombinedDataSourceTracks();
 
@@ -177,6 +191,8 @@ public class IGVSessionReader implements SessionReader {
         }
 
         igv.resetOverlayTracks();
+        if (circular != null && igv.getContentPane() != null)
+            igv.getContentPane().restoreCircularSession(circular, new LinkedHashMap<>(circularTracks));
 
     }
 
@@ -505,7 +521,8 @@ public class IGVSessionReader implements SessionReader {
 
         ResourceLocator resourceLocator = new ResourceLocator(serverURL, absolutePath);
 
-        if (index != null) resourceLocator.setIndexPath(index);
+        if (index != null) resourceLocator.setIndexPath(sessionPath == null || index.equals(".")
+                ? index : getAbsolutePath(index, sessionPath));
 
         if (coverage != null) {
             String absoluteCoveragePath = coverage.equals(".") ? coverage : getAbsolutePath(coverage, sessionPath);
@@ -545,7 +562,6 @@ public class IGVSessionReader implements SessionReader {
         if (type != null && !type.equals("local")) {
             resourceLocator.setFormat(type);
         }
-        resourceLocator.setCoverage(coverage);
         resourceLocator.setTrackLine(trackLine);
 
         if (colorString != null) {
@@ -909,6 +925,95 @@ public class IGVSessionReader implements SessionReader {
         process(session, elements, sessionPath);
 
         return matchedTracks;
+    }
+
+    /**
+     * Bind every Track element's circular-view reference (myigvRef) to the Track instance restored
+     * for it.  More than one session Track element can share the same id (for example the same file
+     * loaded twice); prefer a unique class match, otherwise fall back to element order and log it
+     * rather than dropping every circular reference for that id.
+     */
+    Map<String, Track> mapCircularTracks(Element root, String sessionPath) {
+        Map<String, Track> mapped = mapCircularTracks(root, id -> {
+            List<Track> matched = getTracksById(id);
+            if (matched == null && id != null) matched = allTracks.get(getAbsolutePath(id, sessionPath));
+            return matched;
+        });
+        circularTracks.clear();
+        circularTracks.putAll(mapped);
+        return new LinkedHashMap<>(mapped);
+    }
+
+    static Map<String, Track> mapCircularTracks(Element root,
+                                                java.util.function.Function<String, List<Track>> lookup) {
+        List<Element> elements = new ArrayList<>();
+        collectTrackElements(root, elements);
+        return mapCircularTracks(elements, lookup);
+    }
+
+    private static void collectTrackElements(Node node, List<Element> out) {
+        NodeList children = node.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node child = children.item(i);
+            if (!(child instanceof Element)) continue;
+            Element element = (Element) child;
+            if (nodeIsTrack(element)) out.add(element);
+            collectTrackElements(element, out);
+        }
+    }
+
+    static Map<String, Track> mapCircularTracks(List<Element> elements,
+                                                java.util.function.Function<String, List<Track>> lookup) {
+        Map<String, Track> result = new LinkedHashMap<>();
+        Map<String, Integer> occurrences = new HashMap<>();
+        Set<Track> assigned = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Element element : elements) {
+            String id = checkTrackId(getAttribute(element, SessionAttribute.ID));
+            int occurrence = occurrences.merge(String.valueOf(id), 1, Integer::sum) - 1;
+            String ref = element.getAttribute(CircularProject.TRACK_REF);
+            if (ref == null || ref.isEmpty()) continue;
+            List<Track> matchedTracks = lookup.apply(id);
+            if (matchedTracks == null || matchedTracks.isEmpty()) {
+                log.warn("No track found for circular reference " + ref + " (id " + id + ")");
+                continue;
+            }
+            Track selected = matchedTracks.size() == 1
+                    ? matchedTracks.get(0)
+                    : selectCircularTrack(element, matchedTracks, occurrence, assigned);
+            assigned.add(selected);
+            result.put(ref, selected);
+        }
+        return result;
+    }
+
+    private static Track selectCircularTrack(Element element, List<Track> matchedTracks,
+                                             int occurrence, Set<Track> assigned) {
+        String clazz = element.getAttribute("clazz");
+        List<Track> candidates = new ArrayList<>();
+        if (clazz != null && !clazz.trim().isEmpty()) {
+            for (Track track : matchedTracks) {
+                if (!assigned.contains(track) && classMatches(track, clazz)) candidates.add(track);
+            }
+            if (candidates.isEmpty()) {
+                // All tracks of this class were already claimed; re-check without the assigned filter.
+                for (Track track : matchedTracks) if (classMatches(track, clazz)) candidates.add(track);
+            }
+        }
+        if (candidates.size() == 1) return candidates.get(0);
+        int index = occurrence >= 0 && occurrence < matchedTracks.size()
+                ? occurrence : Math.max(0, matchedTracks.size() - 1);
+        log.warn("Circular track reference " + element.getAttribute(CircularProject.TRACK_REF)
+                + " (id " + getAttribute(element, SessionAttribute.ID) + ", class " + clazz
+                + ") matches " + matchedTracks.size() + " tracks; using track " + (index + 1)
+                + " in element order.");
+        return matchedTracks.get(index);
+    }
+
+    private static boolean classMatches(Track track, String className) {
+        for (Class<?> c = track.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (c.getName().equals(className) || c.getSimpleName().equals(className)) return true;
+        }
+        return false;
     }
 
     /**

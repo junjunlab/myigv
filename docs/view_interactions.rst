@@ -41,28 +41,33 @@ The changes are confined to ``DataPanel.mouseWheelMoved``:
 * ``e.consume()`` prevents the event from also triggering vertical scrolling.
 
 .. figure:: images/zoom_tip.png
-   :alt: A circular ring sector with red interaction arcs before a wheel notch
+   :alt: Circular ring sector with chr9 and chr8 ideogram bands and two red interaction arcs before a wheel notch
    :width: 100%
 
-   Zoomed detail of a circular ring sector before a single wheel notch: two
-   red interaction arcs above a curved ideogram segment with kb tick labels.
+   Zoomed detail of the whole-genome ring before a single wheel notch toward the
+   cursor: the curved hg38 ideogram across the chr9 | chr8 boundary (chr9 on the
+   left, chr8 on the right, real cytoband stripes, Mb tick labels and chromosome
+   names) with two red interaction arcs drawn from real ``hg38_links.bed`` rows.
 
 .. figure:: images/zoom_tip_after.png
-   :alt: The same circular sector after one wheel notch toward the cursor
+   :alt: The same chr9 and chr8 ring sector after one wheel notch toward the cursor
    :width: 100%
 
-   The same sector after one wheel notch toward the cursor.  The two captures
-   differ in only a small fraction of pixels — the difference is deliberately
-   subtle: the locus under the pointer stays put, rather than the arcs and
-   ideogram visibly scaling up.
+   The same sector after one wheel notch toward the cursor on chr9.  The two
+   captures differ in only a small fraction of pixels (about 3.5 %) — the
+   difference is deliberately subtle: the chr9 band, its ticks and the arc
+   anchors rescale around the pointer, which itself stays put, rather than the
+   arcs and ideogram visibly scaling up.
 
 .. note::
 
    These two captures come from the headless render harness and show a
    **circular ring sector**, not a tooltip or a horizontal track panel.  They
-   are a before/after pair for a single zoom step, not a dramatic
-   magnification; the same ``doIncrementZoomAtCursor`` call is used by the
-   linear ``DataPanel`` and by the Sashimi plot.
+   are a before/after pair for a single zoom step toward the cursor, not a
+   dramatic magnification: on the ring one Shift + wheel notch narrows the
+   chromosome window under the pointer (the ring counterpart of the
+   ``doIncrementZoomAtCursor`` call used by the linear ``DataPanel`` and by the
+   Sashimi plot).
 
 .. note::
 

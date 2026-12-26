@@ -412,6 +412,26 @@ public class HiCFileReader {
         }
 
         @Override
+        public synchronized double[] normalizationFactors(String chr, int[] selected, String method) throws IOException {
+            if (!"COOLER_BALANCED".equals(method)) throw new IOException("Select Cooler balanced for cooler files.");
+            Resolution res=byBinSize.get(current.getBinSize());
+            String prefix=res==null?"":res.prefix;
+            Dataset weights=dataset(hdf,prefix+"bins/weight");
+            if(weights==null) throw new IOException("Missing bins/weight at "+current.getBinSize()+" bp.");
+            int first=selected[0], last=selected[selected.length-1];
+            double[] slice=toDoubleArray(weights.getData(new long[]{first},new int[]{last-first+1}));
+            double[] factors=new double[selected.length];
+            for(int i=0;i<selected.length;i++) {
+                double v=slice[selected[i]-first];
+                factors[i]=Double.isFinite(v)&&v>0?v:Double.NaN;
+            }
+            return factors;
+        }
+
+        @Override
+        public synchronized boolean hasReadErrors() { return current.hasReadErrors(); }
+
+        @Override
         public synchronized int getBinSize() {
             return current.getBinSize();
         }

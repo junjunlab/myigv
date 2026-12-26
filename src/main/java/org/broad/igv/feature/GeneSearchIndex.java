@@ -142,7 +142,7 @@ public class GeneSearchIndex {
             if (ready || failed) return;
 
             long t0 = System.currentTimeMillis();
-            Map<String, Entry> entries = new HashMap<>(100000);
+            Map<String, Entry> entries = new java.util.LinkedHashMap<>(100000);
 
             try {
                 // Preferred: records whose type is gene-like (gene, pseudogene, ncRNA_gene, ...)
@@ -162,10 +162,10 @@ public class GeneSearchIndex {
 
             for (Entry entry : entries.values()) {
                 IGVNamedFeature feature = entry.feature;
-                primaries.putIfAbsent(feature.getName().toUpperCase(), feature);
+                primaries.put(feature.getName().toUpperCase(java.util.Locale.ROOT) + "\t" + primaries.size(), feature);
                 for (String alias : entry.aliases) {
-                    List<IGVNamedFeature> list = aliases.computeIfAbsent(alias.toUpperCase(), k -> new ArrayList<>(1));
-                    if (list.size() < 20 && !list.contains(feature)) {
+                    List<IGVNamedFeature> list = aliases.computeIfAbsent(alias.toUpperCase(java.util.Locale.ROOT), k -> new ArrayList<>(1));
+                    if (!list.contains(feature)) {
                         list.add(feature);
                     }
                 }
@@ -186,18 +186,13 @@ public class GeneSearchIndex {
      */
     public List<IGVNamedFeature> exact(String name) {
         if (name == null) return Collections.emptyList();
-        String key = name.trim().toUpperCase();
+        String key = name.trim().toUpperCase(java.util.Locale.ROOT);
         if (key.isEmpty()) return Collections.emptyList();
 
         Map<String, List<IGVNamedFeature>> aliases = aliasMap;
         if (aliases != null) {
             List<IGVNamedFeature> hits = aliases.get(key);
             if (hits != null && !hits.isEmpty()) return hits;
-        }
-        TreeMap<String, IGVNamedFeature> primaries = primaryMap;
-        if (primaries != null) {
-            IGVNamedFeature f = primaries.get(key);
-            if (f != null) return Collections.singletonList(f);
         }
         return Collections.emptyList();
     }
@@ -207,7 +202,7 @@ public class GeneSearchIndex {
      */
     public List<IGVNamedFeature> prefix(String name, int limit) {
         if (name == null) return Collections.emptyList();
-        String key = name.trim().toUpperCase();
+        String key = name.trim().toUpperCase(java.util.Locale.ROOT);
         if (key.isEmpty()) return Collections.emptyList();
 
         TreeMap<String, IGVNamedFeature> primaries = primaryMap;
@@ -283,12 +278,15 @@ public class GeneSearchIndex {
                 String primary = symbol != null ? symbol : id;
                 if (primary == null || primary.isEmpty()) continue;
 
-                String key = primary.toUpperCase();
+                String chr = canonicalChrName(cols[0].trim(), genome);
+                // Only transcript/exon fallback records of the same gene are unioned.
+                String key = chr + "\t" + cols[6] + "\t" + (id == null ? primary : id)
+                        + (fallbackMode ? "" : "\t" + start + "\t" + end);
                 Entry entry = entries.get(key);
                 if (entry == null) {
-                    String chr = canonicalChrName(cols[0].trim(), genome);
-                    BasicFeature feature = new BasicFeature(chr, start, end);
+                    BasicFeature feature = new BasicFeature(chr, start, end, Strand.fromString(cols[6]));
                     feature.setName(primary);
+                    feature.setIdentifier(id);
                     feature.setType("gene");
                     entry = new Entry(feature);
                     entries.put(key, entry);

@@ -26,7 +26,7 @@ java -version
 
 # Check if there is a user-specified Java arguments file
 if [ -e "$HOME/.igv/java_arguments" ]; then
-    java --module-path="${prefix}/lib" -Xmx8g \
+    java --module-path="${prefix}/lib" -Xmx4g \
         @"${prefix}/igv.args" \
         -Xdock:name="IGV" \
         -Xdock:icon="${prefix}/IGV_64.png" \
@@ -36,7 +36,7 @@ if [ -e "$HOME/.igv/java_arguments" ]; then
         @"$HOME/.igv/java_arguments" \
         --module=org.igv/org.broad.igv.ui.Main "$@"
 else
-    java -showversion --module-path="${prefix}/lib" -Xmx8g \
+    java -showversion --module-path="${prefix}/lib" -Xmx4g \
         @"${prefix}/igv.args" \
         -Xdock:name="IGV" \
         -Xdock:icon="${prefix}/IGV_64.png" \

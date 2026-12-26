@@ -131,7 +131,9 @@ public class IGV implements IGVEventObserver {
     /**
      * Timer for triggering periodic autosave of current session
      */
-    private Timer sessionAutosaveTimer = new Timer();
+    private Timer sessionAutosaveTimer;
+    private final java.util.concurrent.atomic.AtomicInteger restoring = new java.util.concurrent.atomic.AtomicInteger();
+    public boolean isRestoringSession() { return restoring.get() > 0; }
 
     // Misc state
     private Map<String, List<Track>> overlayTracksMap = new HashMap<>();
@@ -290,10 +292,15 @@ public class IGV implements IGVEventObserver {
 
         // Start running periodic autosaves (unless the user has specified not to retain timed autosaves)
 
-        if (PreferencesManager.getPreferences().getAsInt(Constants.AUTOSAVES_TO_KEEP) > 0) {
-            int timerDelay = PreferencesManager.getPreferences().getAsInt(AUTOSAVE_FREQUENCY) * 60000; // Convert timer delay to ms
-            sessionAutosaveTimer.scheduleAtFixedRate(new AutosaveTimerTask(this), timerDelay, timerDelay);
-        }
+        configureTimedAutosave();
+    }
+
+    public synchronized void configureTimedAutosave() {
+        stopTimedAutosave();
+        if (PreferencesManager.getPreferences().getAsInt(Constants.AUTOSAVES_TO_KEEP) <= 0) return;
+        long delay = Math.max(1, PreferencesManager.getPreferences().getAsInt(AUTOSAVE_FREQUENCY)) * 60_000L;
+        sessionAutosaveTimer = new Timer("myigv-autosave", true);
+        sessionAutosaveTimer.schedule(new AutosaveTimerTask(this), delay, delay);
     }
 
     public JRootPane getRootPane() {
@@ -935,6 +942,7 @@ public class IGV implements IGVEventObserver {
         menuBar.resetSessionActions();
 
         getMainPanel().resetPanels();   // Also clears all tracks
+        if (contentPane != null) contentPane.resetCircularSession();
         getMainPanel().updatePanelDimensions();
         revalidateTrackPanels();
     }
@@ -978,7 +986,8 @@ public class IGV implements IGVEventObserver {
 
                 String searchText = locus == null ? session.getLocus() : locus;
                 if (!FrameManager.isGeneListMode() && searchText != null && searchText.trim().length() > 0) {
-                    goToLocus(searchText);
+                    // A saved horizontal locus must not overwrite a restored circular zoom.
+                    contentPane.getCommandBar().searchByLocus(searchText, locus != null);
                 }
 
                 mainFrame.setTitle(UIConstants.APPLICATION_NAME + " - Session: " + sessionPath);
@@ -1033,7 +1042,10 @@ public class IGV implements IGVEventObserver {
             sessionReader = new IGVSessionReader(this);
         }
 
-        sessionReader.loadSession(inputStream, session, sessionPath);
+        restoring.incrementAndGet();
+        try {
+            sessionReader.loadSession(inputStream, session, sessionPath);
+        } finally { restoring.decrementAndGet(); }
 
         double[] dividerFractions = session.getDividerFractions();
         if (dividerFractions != null) {
@@ -1956,13 +1968,15 @@ public class IGV implements IGVEventObserver {
 
             } else {
                 // Check whether autosave is set to load and exists
-                boolean autosavePresent = false;
-                try {
-                    autosavePresent = SessionAutosaveManager.getMostRecentAutosaveFile().isPresent();
-                } catch (Exception e) {
-                    log.error("Failure trying to get most recent autosave file", e);
+                File recovery = null;
+                if (igvArgs.canRestoreAutosave() && preferences.getAsBoolean(AUTOLOAD_LAST_AUTOSAVE)) {
+                    try {
+                        recovery = SessionAutosaveManager.getMostRecentAutosaveFile().orElse(null);
+                    } catch (Exception e) {
+                        log.error("Failure trying to get most recent autosave file", e);
+                    }
                 }
-                boolean loadAutosave = autosavePresent && PreferencesManager.getPreferences().getAsBoolean(AUTOLOAD_LAST_AUTOSAVE);
+                boolean loadAutosave = recovery != null;
 
                 boolean genomeLoaded = false;
                 if (igvArgs.getGenomeId() != null) {
@@ -2096,8 +2110,7 @@ public class IGV implements IGVEventObserver {
                         boolean success = false;
                         try {
                             // Get the last autosave and attempt to load
-                            File sessionAutosave = SessionAutosaveManager.getMostRecentAutosaveFile().get();
-                            success = loadSession(sessionAutosave.getAbsolutePath(), null);
+                            success = loadSession(recovery.getAbsolutePath(), null);
                         } catch (Exception e) {
                             log.error("Failure trying to load most recent autosave file", e);
                         }
@@ -2384,8 +2397,9 @@ public class IGV implements IGVEventObserver {
     /**
      * Stops the scheduled autosave task
      */
-    public void stopTimedAutosave() {
-        sessionAutosaveTimer.cancel();
+    public synchronized void stopTimedAutosave() {
+        if (sessionAutosaveTimer != null) sessionAutosaveTimer.cancel();
+        sessionAutosaveTimer = null;
     }
 
     // Thread pool for loading data

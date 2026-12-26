@@ -9,8 +9,8 @@ import javax.swing.*;
 import javax.swing.event.MenuEvent;
 import javax.swing.event.MenuListener;
 import java.io.File;
-import java.util.Arrays;
-import java.util.Collections;
+import org.broad.igv.prefs.Constants;
+import org.broad.igv.prefs.PreferencesManager;
 import java.util.Optional;
 
 /**
@@ -36,9 +36,14 @@ public class AutosaveMenu extends JMenu {
         Optional<File> exitAutosave = SessionAutosaveManager.getExitSessionAutosaveFile();
         // Get a current list of timed autosaves
         File[] timedAutosaves = SessionAutosaveManager.getTimedSessionAutosaveFiles();
-        Arrays.sort(timedAutosaves, Collections.reverseOrder());
         // Remove what's in the menu right now
         this.removeAll();
+        add("Autosave settings…").addActionListener(e -> settings());
+        if (exitAutosave.isEmpty() && timedAutosaves.length == 0) {
+            add("No recovery files yet").setEnabled(false);
+            return;
+        }
+        addSeparator();
         // Add the exit session autosave file if it exists
         if(exitAutosave.isPresent()) {
             add(MenuAndToolbarUtils.createMenuItem(
@@ -55,5 +60,34 @@ public class AutosaveMenu extends JMenu {
                     new OpenSessionMenuAction(timedAutosave.getAbsolutePath(), IGV.getInstance())
             ));
         }
+    }
+
+    private void settings() {
+        var prefs = PreferencesManager.getPreferences();
+        var interval = new JSpinner(new SpinnerNumberModel(
+                Math.max(1,prefs.getAsInt(Constants.AUTOSAVE_FREQUENCY)),1,Integer.MAX_VALUE,1));
+        var count = new JSpinner(new SpinnerNumberModel(
+                Math.max(0,prefs.getAsInt(Constants.AUTOSAVES_TO_KEEP)),0,Integer.MAX_VALUE,1));
+        var exit = new JCheckBox("Save on exit",prefs.getAsBoolean(Constants.AUTOSAVE_ON_EXIT));
+        var reopen = new JCheckBox("Open the most recent complete backup on startup",
+                prefs.getAsBoolean(Constants.AUTOLOAD_LAST_AUTOSAVE));
+        Object[] controls = {"Minutes between backups",interval,
+                "Timed backups to keep (0 disables the timer)",count,exit,reopen,
+                "Session XML includes file paths and imported circular data.",
+                "Older timed backups are removed after the next successful save."};
+        if (JOptionPane.showConfirmDialog(IGV.getInstance().getMainFrame(),controls,"Autosave settings",
+                JOptionPane.OK_CANCEL_OPTION,JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        try {
+            interval.commitEdit();
+            count.commitEdit();
+        } catch (java.text.ParseException ex) {
+            JOptionPane.showMessageDialog(this, "Enter whole numbers within the allowed range.");
+            return;
+        }
+        prefs.put(Constants.AUTOSAVE_FREQUENCY,interval.getValue().toString());
+        prefs.put(Constants.AUTOSAVES_TO_KEEP,count.getValue().toString());
+        prefs.put(Constants.AUTOSAVE_ON_EXIT,exit.isSelected());
+        prefs.put(Constants.AUTOLOAD_LAST_AUTOSAVE,reopen.isSelected());
+        IGV.getInstance().configureTimedAutosave();
     }
 }

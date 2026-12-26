@@ -47,6 +47,11 @@ jobs:
           echo "AboutDialog FALLBACK_VERSION : '${ABOUT}'"
           echo "workflow --app-version       : '${JPACKAGE}'"
           echo "workflow zip names           : '${ZIPNAMES}'"
+          GRADLE=$(sed -n 's/^version=//p' gradle.properties | tr -d '\r')
+          if [ "$GRADLE" != "$ABOUT" ]; then
+            echo "::error::gradle.properties ($GRADLE) does not match FALLBACK_VERSION ($ABOUT)"
+            exit 1
+          fi
           if [ -z "$ABOUT" ]; then
             echo "::error::could not read FALLBACK_VERSION from AboutDialog.java"
             exit 1
@@ -96,7 +101,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           "$JAVA_HOME/bin/jpackage" --type exe \
-            --name myigv --app-version 1.0.3 --vendor junjunlab \
+            --name myigv --app-version 1.0.4 --vendor junjunlab \
             --runtime-image build/jp/runtime \
             --module-path build/myigv-dist/lib \
             --module org.igv/org.broad.igv.ui.Main \
@@ -114,7 +119,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           "$JAVA_HOME/bin/jpackage" --type dmg \
-            --name myigv --app-version 1.0.3 --vendor junjunlab \
+            --name myigv --app-version 1.0.4 --vendor junjunlab \
             --runtime-image build/jp/runtime \
             --module-path build/myigv-dist/lib \
             --module org.igv/org.broad.igv.ui.Main \
@@ -138,7 +143,7 @@ jobs:
         run: |
           mkdir -p build/installer
           "$JAVA_HOME/bin/jpackage" --type app-image \
-            --name myigv --app-version 1.0.3 --vendor junjunlab \
+            --name myigv --app-version 1.0.4 --vendor junjunlab \
             --runtime-image build/jp/runtime \
             --module-path build/myigv-dist/lib \
             --module org.igv/org.broad.igv.ui.Main \
@@ -149,7 +154,7 @@ jobs:
             --app-content build/jp/app-content \
             --icon resources/IGV_64.ico \
             --dest build/jp/appimg
-          powershell -NoProfile -Command "Compress-Archive -Path 'build/jp/appimg/myigv' -DestinationPath 'build/installer/myigv-1.0.3-win-app.zip' -Force"
+          powershell -NoProfile -Command "Compress-Archive -Path 'build/jp/appimg/myigv' -DestinationPath 'build/installer/myigv-1.0.4-win-app.zip' -Force"
         shell: bash
 
       - name: Create macOS app-image archive
@@ -157,7 +162,7 @@ jobs:
         run: |
           mkdir -p build/installer
           "$JAVA_HOME/bin/jpackage" --type app-image \
-            --name myigv --app-version 1.0.3 --vendor junjunlab \
+            --name myigv --app-version 1.0.4 --vendor junjunlab \
             --runtime-image build/jp/runtime \
             --module-path build/myigv-dist/lib \
             --module org.igv/org.broad.igv.ui.Main \
@@ -171,7 +176,7 @@ jobs:
             --mac-package-identifier org.junjunlab.myigv \
             --dest build/jp/appimg
           cd build/jp/appimg
-          zip -qry ../../installer/myigv-1.0.3-mac-app.zip myigv.app
+          zip -qry ../../installer/myigv-1.0.4-mac-app.zip myigv.app
         shell: bash
 
       - name: Upload installer

@@ -1,4 +1,6 @@
-# myigv —— 自带离线注释包的 IGV
+# myigv 1.0.4
+
+参阅 [1.0.4 使用说明](CHANGELOG-1.0.4.md)，了解多区域排图、Hi-C 对比、环形项目与批量导出。
 
 基于 **IGV 2.19.8** 源码构建，把 IGV 打开时原本需要联网下载的**注释类资源**全部预打包进安装包，
 使软件在断网/弱网环境下也能正常加载基因组与注释；而**参考基因组序列**（`.fa` / `.2bit`）仍保持
@@ -20,7 +22,7 @@ build/myigv-dist/myigv.sh       # Linux / macOS
 
 ## 离线能力说明
 
-**已打包（断网可用，共 119 个资源 ~86MB）：**
+**已打包（断网可用，共 123 条资源记录，约 102 MB）**
 
 - 18 个 Hosted Genomes 对话框中的基因组配置（`.json` / `.gbk`）；
 - 染色体大小、染色体带（cytoBand）、别名、chromAlias 等辅助文件；
@@ -93,7 +95,7 @@ Gene List 里记录的是基因名（feature 命中）或坐标（locus 命中�
 
 加载时自动完成两步：
 
-1. 检查是否按「染色体 + 起点」有序。若乱序，就在旁边生成排序副本
+1. 检查是否按「染色体 + 起点」有序。若乱序，就在派生缓存中生成排序副本
    `xxx.sorted.gtf` 并加载该副本——**原文件不会被修改**；
 2. 若没有 `.idx` 索引，自动建立 tribble 索引。
 
@@ -107,7 +109,7 @@ Gene List 里记录的是基因名（feature 命中）或坐标（locus 命中�
 
 **说明与开关**
 
-- **压缩文件直接读取**：`.gtf.gz` / `.gff.gz` 会先解压成同目录的 `.gtf` / `.gff`（已有且较新则复用），
+- **压缩文件读取**　`.gtf.gz` / `.gff.gz` 会先解压到派生缓存中的 `.gtf` / `.gff`，
   再排序 + 建索引；`.fa.gz` / `.fasta.gz` 同理先解压成 `.fa` 再建 `.fai`。已经是 bgzip + tabix（`.tbi`）
   或 bgzip + `.gzi`/`.fai` 的文件不解压，按索引直接读取。原压缩文件不会被修改。
 - 目录只读等导致写入失败时只会记录日志，文件照常加载，不会中断。
@@ -118,7 +120,7 @@ Gene List 里记录的是基因名（feature 命中）或坐标（locus 命中�
 - `TrackLoader.load`：加载前调用 `AutoIndexer.ensureSortedAndIndexed`，必要时把 locator 指向排序副本
   （同时保留原文件名作为轨道名）。
 - `FastaUtils.ensureIndexed` + `FastaGenomeLoader`：静默建 `.fai`，行长不一致时自动规范化并重试。
-- `org/broad/igv/util/GzipUtils.java`（新增）：识别 gzip / BGZF，按需解压到同级文件（复用较新副本、原子替换）。
+- `org/broad/igv/util/GzipUtils.java` 识别 gzip / BGZF，按需解压到独立缓存，按源路径、大小和修改时间复用副本。
 - `GenomeLoader.getLoader`：`.fa.gz` 不再直接报错，先解压再走 FASTA 索引流程。
 
 ## 加载 BAM 时自动建索引
@@ -155,7 +157,7 @@ Gene List 里记录的是基因名（feature 命中）或坐标（locus 命中�
     列出全部档位，默认从最接近 10 kb 的那档开始，之后随视口自动切档，切过的档会缓存在内存里）
   - Juicer `.hic`（Aiden Lab 格式，**按需读取 block**，不会把几百 MB 的文件整体载入内存；
     文件里若有多档分辨率，按视口自动切换）
-  - gzip 包装的 `.cool.gz` / `.h5.gz`：首次加载自动解压到同目录，之后直接复用；
+  - gzip 包装的 `.cool.gz` / `.h5.gz` 首次加载自动解压到派生缓存，之后按源文件信息复用。
 - **两种显示**：三角形（矩阵旋转 45°，x 为两个锚点的中点、y 为两点距离）与方形（双轴均为基因组坐标，对角线左上→右下）；
 - **配色**：`RdYlBu_r`（深蓝 → 黄 → 深红），上限取紧邻对角线值的 80 分位、下限取远距离接触的中位数，与 pyGenomeTracks 的取值方式一致；
 - **BEDPE interaction 轨道（loops / arcs）**：

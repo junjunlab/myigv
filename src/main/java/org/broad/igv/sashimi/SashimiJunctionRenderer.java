@@ -61,6 +61,9 @@ import static org.broad.igv.prefs.Constants.SASHIMI_SHOW_COVERAGE;
  * regions, draws that, too; otherwise indicates flanking regions with rectangles
  */
 public class SashimiJunctionRenderer extends IGVFeatureRenderer {
+    static float arcWidth = 3f;
+    static int countFont = 11;
+    static int labelMinimum = 0;
 
     private static Logger log = LogManager.getLogger(SashimiJunctionRenderer.class);
 
@@ -386,7 +389,7 @@ public class SashimiJunctionRenderer extends IGVFeatureRenderer {
         g2D.setBackground(background);
 
         double minStrokeSize = 0.1f;
-        double maxStrokeSize = 3.0f;
+        double maxStrokeSize = arcWidth;
 
         double strokeSize = maxStrokeSize;
 
@@ -394,7 +397,7 @@ public class SashimiJunctionRenderer extends IGVFeatureRenderer {
         //to make things crash
         if (maxDepth >= 2) {
             double scale = (maxStrokeSize - minStrokeSize) / Math.log(maxDepth);
-            strokeSize = scale * Math.log(effDepth) + minStrokeSize;
+            strokeSize = scale * Math.log(Math.max(1, effDepth)) + minStrokeSize;
         }
 
         Stroke stroke = new BasicStroke((float) strokeSize);
@@ -438,6 +441,9 @@ public class SashimiJunctionRenderer extends IGVFeatureRenderer {
                 shape = createDepthEllipse(maxPossibleShapeHeight, depthProportionOfMax, midX, actArcPeakY);
                 break;
             case TEXT:
+                if (depth < labelMinimum) break;
+                Font priorFont = g2D.getFont();
+                g2D.setFont(priorFont.deriveFont((float)countFont));
                 String text = "" + depth;
                 Rectangle2D textBounds = g2D.getFontMetrics().getStringBounds(text, g2D);
 
@@ -453,7 +459,7 @@ public class SashimiJunctionRenderer extends IGVFeatureRenderer {
                 int h = rectHeight;
                 g2D.clearRect(intX, intY, w, h);
                 GraphicUtils.drawCenteredText(text, intX, intY, w, h, g2D);
-                //g2D.drawString(text, floatX , floatY);
+                g2D.setFont(priorFont);
 
                 break;
         }

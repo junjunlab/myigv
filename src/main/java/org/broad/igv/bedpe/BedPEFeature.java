@@ -56,11 +56,11 @@ public class BedPEFeature implements BedPE {
     }
 
     public double getMidStart() {
-        return Math.min ((start1 + end1) / 2.0, (start2 + end2) / 2.0);
+        return Math.min (((long)start1 + end1) / 2.0, ((long)start2 + end2) / 2.0);
     }
 
     public double getMidEnd() {
-        return Math.max ((start1 + end1) / 2.0, (start2 + end2) / 2.0);
+        return Math.max (((long)start1 + end1) / 2.0, ((long)start2 + end2) / 2.0);
     }
 
     @Override

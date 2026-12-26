@@ -39,6 +39,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static junit.framework.Assert.assertEquals;
+import static junit.framework.Assert.assertFalse;
 import static junit.framework.Assert.assertNotNull;
 import static junit.framework.Assert.assertTrue;
 
@@ -233,11 +234,17 @@ public class FastaUtilsTest extends AbstractHeadlessTest {
     public void testEnsureIndexedUnevenFastaWritesRegularizedCopy() throws Exception {
         File dir = java.nio.file.Files.createTempDirectory("myigv_fasta").toFile();
         File input = new File(dir, "uneven.fa");
+        var sibling = dir.toPath().resolve("uneven.regularized.fa");
+        var sidecar = dir.toPath().resolve("uneven.fa.fai");
+        java.nio.file.Files.writeString(sibling, "original");
+        java.nio.file.Files.writeString(sidecar, "old index");
         java.nio.file.Files.copy(new File(TestUtils.DATA_DIR + "fasta/fasta_uneven.fa").toPath(), input.toPath());
 
         String[] result = FastaUtils.ensureIndexed(input.getAbsolutePath(), input.getAbsolutePath() + ".fai");
 
         assertTrue("expected a regularized copy, got " + result[0], result[0].endsWith(".regularized.fa"));
+        assertEquals("original", java.nio.file.Files.readString(sibling));
+        assertEquals("old index", java.nio.file.Files.readString(sidecar));
         assertTrue(new File(result[0]).isFile());
         File idx = new File(result[1]);
         assertTrue(idx.isFile());
@@ -295,10 +302,19 @@ public class FastaUtilsTest extends AbstractHeadlessTest {
         assertNotNull(loader);
         Genome genome = loader.loadGenome();
         assertNotNull(genome);
-        assertTrue("the fasta should have been decompressed next to the .gz",
-                new File(dir, "genome.fa").isFile());
+        // The decompressed FASTA is cached in the derived directory, never next to the .gz.
+        assertFalse("the .gz must not be decompressed next to itself",
+                new File(dir, "genome.fa").exists());
+        java.io.File plain = org.broad.igv.util.DerivedFiles.output(gz, "genome.fa");
+        assertTrue("the fasta should have been decompressed into the derived cache: " + plain,
+                plain.isFile());
         assertTrue("the decompressed fasta should be indexed",
-                new File(dir, "genome.fa.fai").isFile());
+                new File(plain.getAbsolutePath() + ".fai").isFile());
+        assertEquals("decompressed content should match the original fasta",
+                new String(fasta, java.nio.charset.StandardCharsets.UTF_8),
+                java.nio.file.Files.readString(plain.toPath()));
+        assertNotNull("the loaded genome should expose contigs", genome.getChromosome("my:testA"));
+        assertNotNull("the loaded genome should expose contigs", genome.getChromosome("my:testG"));
     }
 
 }

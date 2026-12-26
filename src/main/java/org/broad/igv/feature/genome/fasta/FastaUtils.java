@@ -30,6 +30,8 @@ import org.broad.igv.Globals;
 import org.broad.igv.exceptions.DataLoadException;
 import org.broad.igv.ui.util.MessageUtils;
 import org.broad.igv.util.GzipUtils;
+import org.broad.igv.util.DerivedFiles;
+import java.nio.file.Files;
 import org.broad.igv.util.ParsingUtils;
 import htsjdk.tribble.readers.AsciiLineReader;
 
@@ -183,7 +185,7 @@ public class FastaUtils {
     public static String[] ensureIndexed(String fastaPath, String indexPath) {
 
         // Gzipped FASTA is not seekable and cannot be indexed as-is, so decompress it once to a
-        // sibling file and index that.  A previously decompressed copy + index is reused.
+        // cached file and index that. A previously decompressed copy + index is reused.
         String plain = GzipUtils.decompressToSibling(fastaPath);
         if (plain != null && !plain.equals(fastaPath)) {
             File plainFile = new File(plain);
@@ -199,33 +201,42 @@ public class FastaUtils {
         File indexFile = new File(indexPath);
 
         try {
-            createIndexFile(fastaPath, indexPath, true);
+            if (indexFile.exists() || !Files.isWritable(indexFile.getAbsoluteFile().getParentFile().toPath())) {
+                File source = new File(fastaPath);
+                indexFile = DerivedFiles.output(source, source.getName() + ".fai");
+                indexPath = indexFile.getAbsolutePath();
+            }
+            buildIndex(fastaPath, indexFile);
             if (indexFile.isFile() && indexFile.length() > 0) {
                 return new String[]{fastaPath, indexPath};
             }
         } catch (Exception e) {
             String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
             boolean lineLengthProblem = msg.contains("uneven line length") || msg.contains("blank line");
-            deleteIndexIfEmpty(indexFile);
             if (!lineLengthProblem) {
                 log.error("Could not index fasta " + fastaPath + ": " + e.getMessage(), e);
                 return new String[]{fastaPath, indexPath};
             }
         }
-        deleteIndexIfEmpty(indexFile);
 
         File input = new File(fastaPath);
         String name = input.getName();
         int dot = name.lastIndexOf('.');
         String base = dot > 0 ? name.substring(0, dot) : name;
-        File regularized = new File(input.getAbsoluteFile().getParentFile(), base + ".regularized.fa");
-
         try {
-            log.info("Fasta line lengths are uneven, writing normalized copy " + regularized.getAbsolutePath());
-            regularizeFastaFile(input, regularized);
+            File regularized = DerivedFiles.output(input, base + ".regularized.fa");
+            if (!regularized.isFile()) {
+                var tmp = Files.createTempFile(regularized.getParentFile().toPath(), "regularize-", ".fa");
+                try {
+                    regularizeFastaFile(input, tmp.toFile());
+                    if (Files.size(tmp) == 0) throw new IOException("Empty normalized FASTA");
+                    DerivedFiles.publish(tmp, regularized.toPath());
+                } finally { Files.deleteIfExists(tmp); }
+            }
             String regularizedIndex = regularized.getAbsolutePath() + ".fai";
-            createIndexFile(regularized.getAbsolutePath(), regularizedIndex, true);
             File regIdx = new File(regularizedIndex);
+            if (regIdx.length() == 0 || regIdx.lastModified() < regularized.lastModified())
+                buildIndex(regularized.getAbsolutePath(), regIdx);
             if (regIdx.isFile() && regIdx.length() > 0) {
                 return new String[]{regularized.getAbsolutePath(), regularizedIndex};
             }
@@ -238,12 +249,13 @@ public class FastaUtils {
         return new String[]{fastaPath, indexPath};
     }
 
-    private static void deleteIndexIfEmpty(File indexFile) {
+    private static void buildIndex(String source, File indexFile) throws IOException {
+        var tmp = Files.createTempFile(indexFile.getAbsoluteFile().getParentFile().toPath(), "index-", ".fai");
         try {
-            if (indexFile.exists()) indexFile.delete();
-        } catch (Exception e) {
-            // ignore
-        }
+            createIndexFile(source, tmp.toString(), true);
+            if (Files.size(tmp) == 0) throw new IOException("Empty FASTA index");
+            DerivedFiles.publish(tmp, indexFile.toPath());
+        } finally { Files.deleteIfExists(tmp); }
     }
 
     static void writeLine(Writer writer, String contig, long size, long location, int basesPerLine, int bytesPerLine) throws IOException {

@@ -409,14 +409,17 @@ public class IGVCommandBar extends javax.swing.JPanel implements IGVEventObserve
 
 
     public void searchByLocus(final String searchText) {
+        searchByLocus(searchText, true);
+    }
 
+    public void searchByLocus(final String searchText, boolean followInCircularView) {
         if ((searchText != null) && (searchText.length() > 0)) {
             String homeChr = GenomeManager.getInstance().getCurrentGenome().getHomeChromosome();
             if (searchText.equalsIgnoreCase(homeChr)) {
                 homeButtonActionPerformed(null);
             } else {
                 searchTextField.setText(searchText);
-                searchTextField.searchByLocus(searchText);
+                searchTextField.searchByLocus(searchText, followInCircularView);
             }
         }
     }

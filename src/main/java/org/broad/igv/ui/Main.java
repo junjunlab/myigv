@@ -605,6 +605,12 @@ public class Main {
             return sessionFile;
         }
 
+        /** A recovery session must never replace an explicit launch request. */
+        boolean canRestoreAutosave() {
+            return batchFile == null && sessionFile == null && dataFileStrings == null
+                    && genomeId == null && locusString == null;
+        }
+
         public java.util.List<String> getDataFileStrings() {
             return dataFileStrings;
         }

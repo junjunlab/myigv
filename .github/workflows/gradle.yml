@@ -27,3 +27,5 @@ jobs:
       # Fast sanity check: compile the sources (no large test fixtures needed).
       - name: Compile
         run: ./gradlew compileJava --no-daemon
+      - name: Local myIGV regressions
+        run: ./gradlew test --tests '*AutoIndexerTest' --tests '*GzipUtilsTest' --tests '*MyIgvRegressionTest' --no-daemon

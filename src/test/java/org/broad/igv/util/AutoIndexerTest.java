@@ -84,8 +84,9 @@ public class AutoIndexerTest {
 
         String result = AutoIndexer.ensureSortedAndIndexed(input.getAbsolutePath(), null);
 
-        File sorted = new File(dir, "genes.sorted.gtf");
-        assertEquals(sorted.getAbsolutePath(), result);
+        File sorted = new File(result);
+        assertEquals("genes.sorted.gtf", sorted.getName());
+        assertNotEquals(dir, sorted.getParentFile());
         assertTrue("sorted copy should exist", sorted.isFile());
         assertTrue("index should exist", new File(sorted.getPath() + ".idx").isFile());
         assertTrue("sorted copy should be detected as sorted", AutoIndexer.isSorted(sorted));

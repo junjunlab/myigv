@@ -41,6 +41,7 @@ import org.broad.igv.ui.IGV;
 import javax.swing.*;
 import java.io.BufferedReader;
 import java.io.File;
+import java.nio.file.Files;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -53,7 +54,7 @@ import java.util.Set;
  * <p>
  * <ul>
  * <li>if the file is not sorted by (chromosome, start) an IGV-sorted copy
- * {@code <name>.sorted<ext>} is written next to it;</li>
+ * {@code <name>.sorted<ext>} is written in the derived cache;</li>
  * <li>a tribble index ({@code .idx}) is created if one does not exist.</li>
  * </ul>
  * <p>
@@ -105,13 +106,13 @@ public class AutoIndexer {
     private static String doEnsure(String path, Genome genome) throws Exception {
 
         // A plain-gzip annotation file cannot be indexed in place (gzip is not seekable).
-        // Decompress it once to a sibling file and run the normal sort/index pipeline on that.
+        // Decompress it once to the derived cache and run the normal sort/index pipeline on that.
         // Files that already carry a tabix index are left alone and read through the index.
         if (GzipUtils.hasCompressionSuffix(path)) {
             String base = GzipUtils.stripCompressionSuffix(path).toLowerCase();
             boolean annotation = base.endsWith(".gtf") || base.endsWith(".gff")
                     || base.endsWith(".gff3") || base.endsWith(".gvf");
-            if (annotation && !new File(path + ".tbi").isFile()) {
+            if (annotation && !hasUsableTabix(path)) {
                 String decompressed = GzipUtils.decompressToSibling(path);
                 if (decompressed != null && !decompressed.equals(path)) {
                     path = decompressed;
@@ -127,43 +128,35 @@ public class AutoIndexer {
         // Already indexed -- nothing to do
         if (hasIndex(path)) return path;
 
-        String target = path;
-        File targetFile = file;
-
-        File sortedFile = sortedCopyOf(file);
-        boolean sortedCopyUsable = sortedFile.isFile()
-                && sortedFile.length() > 0
-                && sortedFile.lastModified() >= file.lastModified();
-
-        if (sortedCopyUsable) {
-            if (hasIndex(sortedFile.getPath())) {
-                log.info("Using previously sorted annotation file " + sortedFile.getAbsolutePath());
-                return sortedFile.getPath();
-            }
-            target = sortedFile.getPath();
-            targetFile = sortedFile;
-        } else if (!isSorted(file)) {
+        File sorted = DerivedFiles.output(file, sortedCopyOf(file).getName());
+        if (!sorted.isFile() && !isSorted(file)) {
             status("Sorting " + file.getName() + " ...");
-            log.info("Annotation file is not sorted, sorting to " + sortedFile.getAbsolutePath());
-            deleteQuietly(sortedFile);
-            Sorter sorter = SorterFactory.getSorter(file, sortedFile);
-            if (sorter == null) {
-                log.warn("No sorter available for " + file.getName() + ", loading without an index");
-                return path;
+            File tmp = Files.createTempFile(sorted.getParentFile().toPath(), "sort-", "-" + sorted.getName()).toFile();
+            try {
+                Sorter sorter = SorterFactory.getSorter(file, tmp);
+                if (sorter == null) return path;
+                sorter.run();
+                if (tmp.length() == 0 || !isSorted(tmp)) throw new IOException("Incomplete sorted annotation");
+                DerivedFiles.publish(tmp.toPath(), sorted.toPath());
+            } finally {
+                Files.deleteIfExists(tmp.toPath());
             }
-            sorter.run();
-            if (!sortedFile.isFile() || sortedFile.length() == 0) {
-                log.warn("Sorting produced no output for " + file.getName() + ", loading without an index");
-                return path;
+        }
+        File target = sorted.isFile() ? sorted : file;
+        // A read-only source or an untrusted pre-existing sidecar must remain untouched.
+        if (target == file && (!Files.isWritable(file.getAbsoluteFile().getParentFile().toPath())
+                || new File(path + ".idx").exists())) {
+            target = DerivedFiles.output(file, file.getName());
+            if (!target.isFile()) {
+                var tmp = Files.createTempFile(target.getParentFile().toPath(), "source-", ".part");
+                try {
+                    Files.copy(file.toPath(), tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    DerivedFiles.publish(tmp, target.toPath());
+                } finally { Files.deleteIfExists(tmp); }
             }
-            target = sortedFile.getPath();
-            targetFile = sortedFile;
         }
-
-        if (!createIndex(targetFile, target, genome)) {
-            return target;
-        }
-        return target;
+        createIndex(target, target.getPath(), genome);
+        return target.getPath();
     }
 
     /**
@@ -189,17 +182,19 @@ public class AutoIndexer {
                 log.warn("Index creation returned no index for " + path);
                 return false;
             }
-            IgvTools.writeTribbleIndex(index, idxPath);
-            boolean ok = idxFile.isFile() && idxFile.length() > 0;
-            if (ok) {
-                log.info("Created index " + idxPath);
-            } else {
-                deleteQuietly(idxFile);
+            var tmp = Files.createTempFile(idxFile.getAbsoluteFile().getParentFile().toPath(), "index-", ".idx");
+            try {
+                IgvTools.writeTribbleIndex(index, tmp.toString());
+                if (Files.size(tmp) == 0) return false;
+                IndexFactory.loadIndex(tmp.toString());
+                DerivedFiles.publish(tmp, idxFile.toPath());
+                return true;
+            } finally {
+                Files.deleteIfExists(tmp);
             }
-            return ok;
         } catch (Exception e) {
             log.error("Could not create index for " + path + ": " + e.getMessage(), e);
-            deleteQuietly(idxFile);   // never leave a corrupt index behind
+
             return false;
         }
     }
@@ -267,9 +262,32 @@ public class AutoIndexer {
         return new File(file.getAbsoluteFile().getParentFile(), base + SORTED_SUFFIX + ext);
     }
 
+    private static boolean hasUsableTabix(String path) {
+        File source = new File(path);
+        File tabix = new File(path + ".tbi");
+        if (!tabix.isFile() || tabix.length() == 0 || tabix.lastModified() < source.lastModified()
+                || !GzipUtils.isBgzf(source)) return false;
+        try {
+            return IndexFactory.loadIndex(tabix.getPath()) instanceof htsjdk.tribble.index.tabix.TabixIndex;
+        } catch (RuntimeException ex) {
+            log.warn("Ignoring unreadable tabix index " + tabix, ex);
+            return false;
+        }
+    }
+
     private static boolean hasIndex(String path) {
         File idx = new File(path + ".idx");
-        return idx.isFile() && idx.length() > 0;
+        File source = new File(path);
+        if (!idx.isFile() || idx.length() == 0 || idx.lastModified() < source.lastModified()) return false;
+        try {
+            Index i = IndexFactory.loadIndex(idx.getPath());
+            return i.isCurrentVersion() && i instanceof htsjdk.tribble.index.AbstractIndex stored
+                    && stored.getIndexedFileSize() == source.length()
+                    && stored.getIndexedFileTS() == source.lastModified();
+        } catch (RuntimeException e) {
+            log.warn("Ignoring unreadable annotation index " + idx, e);
+            return false;
+        }
     }
 
     /**

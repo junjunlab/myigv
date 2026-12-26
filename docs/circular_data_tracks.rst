@@ -159,11 +159,18 @@ Removal calls ``removeLayer(layer)``, refreshes the column and the ring, and
 leaves no ghost row.  There is no ``(hidden)`` residue after a removal.
 
 .. figure:: images/layers_ring.png
-   :alt: Circular ring showing several circular-only layers together
+   :alt: Circular ring with a heatmap layer and two ribbon-link layers drawn in red and blue
    :width: 65%
 
-   Links, heatmap and labels layers can all be active in the same figure; each
-   has its own row and its own context menu.
+   A single figure carrying three circular-only layers at once: a heatmap ring
+   (coloured cells from ``../hg38_heatmap.bed``) and two Links layers drawn in
+   the default ribbon style (red ribbons: every 20th record of
+   ``../hg38_links.bed`` starting at row 1; blue ribbons: every 20th record
+   starting at row 11).  Both Links layers are anchored inside the heatmap
+   band, so the ribbons sit in the free centre and do not cover the heatmap
+   cells.  Each layer has its own row in the Data Tracks column and its own
+   right-click menu, so hiding or removing one layer leaves the others on the
+   ring.
 
 Right-click: normal track rows
 ------------------------------

@@ -38,7 +38,7 @@ public class AutosaveTimerTask extends TimerTask {
             // Save the session to a new file in the autosave directory
             SessionAutosaveManager.saveTimedSessionAutosaveFile(session);
         }
-        catch (IOException err) {
+        catch (IOException | RuntimeException err) {
             // If autosaving fails, notify the user and stop autosaving
             final String message = "Failure while trying to autosave session. Timed autosave will be disabled until IGV is restarted.";
             log.error(message, err);

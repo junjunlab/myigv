@@ -43,6 +43,12 @@ public final class HiCColorScale {
         }),
 
         /** Anchors supplied by the user through "Custom colors...". */
+        PLASMA("Plasma", new int[][]{{13,8,135},{126,3,168},{204,71,120},{248,149,64},{240,249,33}}),
+        INFERNO("Inferno", new int[][]{{0,0,4},{87,16,110},{188,55,84},{249,142,9},{252,255,164}}),
+        MAGMA("Magma", new int[][]{{0,0,4},{81,18,124},{183,55,121},{252,137,97},{252,253,191}}),
+        CIVIDIS("Cividis", new int[][]{{0,32,77},{66,78,108},{124,123,120},{188,174,108},{254,232,56}}),
+        DIVERGING("Blue / white / red", new int[][]{{32,78,145},{255,255,255},{178,24,43}}),
+        PURPLE_GREEN("Purple / white / green", new int[][]{{118,42,131},{255,255,255},{27,120,55}}),
         CUSTOM("Custom...", null);
 
         private final String label;

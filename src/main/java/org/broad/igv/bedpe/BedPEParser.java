@@ -263,7 +263,9 @@ public class BedPEParser {
                 }
             }
 
-            return new Dataset(type, features);
+            Dataset result = new Dataset(type, features);
+            result.skipped = skippedLineCount[0];
+            return result;
         } finally {
             if (br != null) {
                 try {
@@ -446,8 +448,7 @@ public class BedPEParser {
 
     /** Log at most {@link #MAX_LOGGED_SKIPPED_LINES} skipped lines. */
     private static void warnSkippedLine(String reason, String line, int[] skippedLineCount) {
-        if (skippedLineCount[0] < MAX_LOGGED_SKIPPED_LINES) {
-            skippedLineCount[0]++;
+        if (++skippedLineCount[0] <= MAX_LOGGED_SKIPPED_LINES) {
             log.warn("Skipping BEDPE line (" + reason + "): " + line);
             if (skippedLineCount[0] == MAX_LOGGED_SKIPPED_LINES) {
                 log.warn("Further skipped BEDPE lines will not be logged");
@@ -509,6 +510,7 @@ public class BedPEParser {
 
     public static class Dataset {
 
+        public int skipped;
         public DatasetType type;
         public List<BedPEFeature> features;
 

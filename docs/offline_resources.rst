@@ -9,7 +9,7 @@ genomes and annotation tracks. ``myIGV`` pre-packages those annotation
 resources into the distribution so that genomes and their default annotations
 load correctly without a network connection.
 
-A total of **119 resources (about 86 MB)** are bundled. This is an addition
+A total of **123 resources (about 102 MB)** are bundled. This is an addition
 over upstream IGV 2.19.8, which fetches each of these files over the network at
 run time.
 

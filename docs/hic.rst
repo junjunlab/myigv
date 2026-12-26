@@ -214,7 +214,7 @@ with the ``vmin`` label (the "legend has no 0" bug).
 
 .. figure:: images/legend_zero_fixed.png
    :alt: Hi-C colour legend with the lower bound fixed at 0
-   :width: 100%
+   :width: 45%
 
    The in-track colour legend with its lower bound fixed at 0 and values
    labelled to the right of the bar.
@@ -381,10 +381,8 @@ closely reproduces a published loop track.
    :width: 100%
 
    Three stacked horizontal loop tracks with red arcs comparing the circular,
-   ellipse and Bézier arc shapes.  The two parenthetical notes inside the
-   panels are in Chinese (left over from the verification script); the three
-   shapes correspond to the ``Circular arc`` / ``Ellipse arc`` / ``Bezier arc``
-   menu entries.
+   ellipse and Bézier arc shapes.  The three panels correspond to the
+   ``Circular arc`` / ``Ellipse arc`` / ``Bezier arc`` menu entries.
 
 TAD domains overlay
 -------------------
@@ -397,7 +395,7 @@ box along the diagonal (square mode).
 
 .. figure:: images/two_tad_menu_v2.png
    :alt: TAD overlay menu over a triangle Hi-C matrix
-   :width: 100%
+   :width: 45%
 
    The TAD domains menu opened over a triangle Hi-C matrix.
 
@@ -461,7 +459,7 @@ Selecting and styling overlays
 
 .. figure:: images/tad_multiselect.png
    :alt: The Select multiple TAD overlay dialog
-   :width: 100%
+   :width: 55%
 
    The ``Select multiple...`` check-box dialog for choosing several BED
    overlays at once.

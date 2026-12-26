@@ -23,13 +23,14 @@ automatic steps:
 
 #. **Sort check.** ``myIGV`` verifies whether records are ordered by
    *chromosome then start position*. If the file is out of order, a sorted copy
-   named ``xxx.sorted.gtf`` (with the matching extension) is written next to
-   the original and loaded instead. **The original file is never modified.**
+   named ``xxx.sorted.gtf`` (with the matching extension) is written to the
+   derived cache and loaded instead. **The original file is never modified.**
    This matters for Ensembl / GENCODE GTF files: they are sorted by gene start,
    but transcript start positions jump back and forth inside a gene, so htsjdk
    cannot index them directly.
 #. **Index build.** If no ``.idx`` tribble index exists, one is created
-   automatically.
+   automatically. A stale or unreadable sidecar is preserved and a separate
+   copy is indexed in the cache.
 
 During this work the status bar shows ``Sorting ...`` and ``Indexing ...``. The
 track name still shows your original file name, even when a sorted copy is what
@@ -58,8 +59,9 @@ Compressed files are read directly
 Handling of ``.gz`` files is provided by ``org.broad.igv.util.GzipUtils``:
 
 * ``.gtf.gz`` / ``.gff.gz`` are decompressed into a ``.gtf`` / ``.gff`` file in
-  the **same directory** as the source (an existing decompressed file is reused
-  when it is newer), then sorted and indexed as above;
+  the **derived cache** under the application data directory. The cache key
+  uses the canonical source path, size and modification time. Override its
+  location with ``-Dmyigv.cache=<directory>``. Sorting and indexing follow.
 * ``.fa.gz`` / ``.fasta.gz`` are likewise decompressed to ``.fa`` before the
   ``.fai`` index is built;
 * files that are already **bgzip + tabix** (``.tbi``), or **bgzip + ``.gzi`` /
@@ -152,7 +154,7 @@ The table below summarises every switch and every generated filename pattern.
    * - ``xxx.sorted.gtf`` (also ``.gff`` / ``.gff3`` / ``.gvf``)
      - out-of-order GTF/GFF/GFF3/GVF
      - created on demand
-     - Sorted copy written next to the source and loaded instead; the original
+     - Sorted copy written to the derived cache and loaded instead; the original
        file is never changed. Generated once, then reused.
    * - ``xxx.idx``
      - feature files
@@ -173,7 +175,7 @@ The table below summarises every switch and every generated filename pattern.
    * - ``.gtf`` / ``.gff`` / ``.fa`` (decompressed)
      - ``.gtf.gz`` / ``.gff.gz`` / ``.fa.gz`` / ``.fasta.gz``
      - created on demand
-     - Decompressed copy in the same directory (reused when newer); original
+     - Decompressed copy in the derived cache. The original
        ``.gz`` is untouched. bgzip+tabix / bgzip+``.gzi`` files are read
        directly instead.
 
@@ -190,7 +192,7 @@ For developers, the automatic behaviour is wired through these classes:
 * ``FastaUtils.ensureIndexed`` + ``FastaGenomeLoader`` — silently build
   ``.fai``, regularise and retry when line lengths are inconsistent;
 * ``org.broad.igv.util.GzipUtils`` (new) — detect gzip / BGZF, decompress into a
-  same-directory file (reuse newer copy, atomic replace);
+  temporary file and publish the result to the derived cache;
 * ``GenomeLoader.getLoader`` — ``.fa.gz`` is no longer rejected outright; it is
   decompressed first and then follows the FASTA indexing flow;
 * ``org.broad.igv.sam.reader.BamIndexBuilder`` (new) — builds the BAM index

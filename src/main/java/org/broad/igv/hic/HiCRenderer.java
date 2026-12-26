@@ -47,6 +47,15 @@ public final class HiCRenderer {
                                      double minValue, double maxValue,
                                      HiCTransform transform,
                                      HiCColorScale.Palette palette, int[][] customAnchors) {
+        return paintTriangle(img, data, chr, origin, end, depth, heightRatio, minValue, maxValue,
+                transform, palette, customAnchors, null);
+    }
+
+    public static double[] paintTriangle(BufferedImage img, HiCSource data, String chr,
+                                     double origin, double end, double depth, double heightRatio,
+                                     double minValue, double maxValue,
+                                     HiCTransform transform,
+                                     HiCColorScale.Palette palette, int[][] customAnchors, double[] sharedLimits) {
 
         final int w = img.getWidth();
         final int h = img.getHeight();
@@ -85,7 +94,7 @@ public final class HiCRenderer {
         }
 
         final HiCTransform tf = (transform == null) ? HiCTransform.LINEAR : transform;
-        double[] limits = colorLimits(data, chr, origin, end, span, minValue, maxValue, tf);
+        double[] limits = sharedLimits != null ? sharedLimits : colorLimits(data, chr, origin, end, span, minValue, maxValue, tf);
         final double vmin = limits[0];
         final double vmax = limits[1];
         final double floor = limits[2];
@@ -120,7 +129,7 @@ public final class HiCRenderer {
                 if (bin1 >= 0 && bin2 >= 0
                         && (windowFirstBin < 0 || (bin1 >= windowFirstBin && bin2 <= windowLastBin))) {
                     double v = data.getValue(Math.min(bin1, bin2), Math.max(bin1, bin2));
-                    rgb = HiCColorScale.rgb(tf.apply(v, floor), vmin, vmax, drawPalette, drawAnchors);
+                    rgb = !Double.isFinite(v) ? 0x999999 : HiCColorScale.rgb(tf.apply(v, floor), vmin, vmax, drawPalette, drawAnchors);
                 }
                 row[px] = rgb;
             }
@@ -140,6 +149,15 @@ public final class HiCRenderer {
                                    double minValue, double maxValue,
                                    HiCTransform transform,
                                    HiCColorScale.Palette palette, int[][] customAnchors) {
+        return paintSquare(img, data, chr, origin, end, minValue, maxValue,
+                transform, palette, customAnchors, null);
+    }
+
+    public static double[] paintSquare(BufferedImage img, HiCSource data, String chr,
+                                   double origin, double end,
+                                   double minValue, double maxValue,
+                                   HiCTransform transform,
+                                   HiCColorScale.Palette palette, int[][] customAnchors, double[] sharedLimits) {
 
         final int w = img.getWidth();
         final int h = img.getHeight();
@@ -149,7 +167,7 @@ public final class HiCRenderer {
         }
 
         final HiCTransform tf = (transform == null) ? HiCTransform.LINEAR : transform;
-        double[] limits = colorLimits(data, chr, origin, end, span, minValue, maxValue, tf);
+        double[] limits = sharedLimits != null ? sharedLimits : colorLimits(data, chr, origin, end, span, minValue, maxValue, tf);
         final double vmin = limits[0];
         final double vmax = limits[1];
         final double floor = limits[2];
@@ -176,7 +194,7 @@ public final class HiCRenderer {
                 int rgb = WHITE;
                 if (binX >= 0 && binY >= 0) {
                     double v = data.getValue(Math.min(binX, binY), Math.max(binX, binY));
-                    rgb = HiCColorScale.rgb(tf.apply(v, floor), vmin, vmax, drawPalette, drawAnchors);
+                    rgb = !Double.isFinite(v) ? 0x999999 : HiCColorScale.rgb(tf.apply(v, floor), vmin, vmax, drawPalette, drawAnchors);
                 }
                 row[px] = rgb;
             }
@@ -238,7 +256,8 @@ public final class HiCRenderer {
         }
 
         // Floor for log transforms: smallest positive count in the sample.
-        double floor = Math.min(minPositive(adjacent), minPositive(distant));
+        double a = minPositive(adjacent), b = minPositive(distant);
+        double floor = Double.isNaN(a) ? b : Double.isNaN(b) ? a : Math.min(a, b);
         if (!(floor > 0)) {
             floor = 1;
         }
@@ -263,10 +282,17 @@ public final class HiCRenderer {
         // an arbitrary value instead of zero.
         double vmin = tf.apply(0, floor);
 
+        if (Double.isFinite(minValue)) vmin = tf.apply(minValue, floor);
+        if (Double.isFinite(maxValue)) vmax = tf.apply(maxValue, floor);
         if (vmin >= vmax) {
             vmax = vmin + (tf == HiCTransform.LINEAR ? 1 : 1e-3);
         }
         return new double[]{vmin, vmax, floor};
+    }
+
+    public static double[] unionLimits(double[] a, double[] b) {
+        if (a == null) return b.clone();
+        return new double[]{Math.min(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2])};
     }
 
     private static double minPositive(List<Double> values) {

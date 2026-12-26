@@ -33,10 +33,8 @@ package org.broad.igv.ui.action;
 
 import org.broad.igv.DirectoryManager;
 import org.broad.igv.logging.*;
-import org.broad.igv.prefs.Constants;
+import org.broad.igv.Globals;
 import org.broad.igv.prefs.PreferencesManager;
-import org.broad.igv.session.Session;
-import org.broad.igv.session.SessionWriter;
 import org.broad.igv.ui.IGV;
 import org.broad.igv.ui.UIConstants;
 import org.broad.igv.ui.WaitCursorManager;
@@ -45,7 +43,6 @@ import org.broad.igv.ui.util.FileDialogUtils;
 import javax.swing.*;
 import java.awt.event.ActionEvent;
 import java.io.File;
-import java.io.IOException;
 
 /**
  * @author jrobinso
@@ -76,17 +73,15 @@ public class SaveSessionMenuAction extends MenuAction {
     public void actionPerformed(ActionEvent e) {
 
 
-        File sessionFile = null;
-
         String currentSessionFilePath = igv.getSession().getPath();
 
         // Get the parent dir of the session file so we can check if it's in the autosave directory
-        File parentDir = currentSessionFilePath == null ? null : new File(new File(currentSessionFilePath).getParent());
+        File parentDir = currentSessionFilePath == null ? null : new File(currentSessionFilePath).getAbsoluteFile().getParentFile();
 
         // If the filepath is null or the file is in the autosave dir, use the default session file name
-        String initFile = currentSessionFilePath == null  || parentDir.equals(DirectoryManager.getAutosaveDirectory()) ?
+        String initFile = currentSessionFilePath == null || DirectoryManager.getAutosaveDirectory().equals(parentDir) ?
                 UIConstants.DEFAULT_SESSION_FILE : currentSessionFilePath;
-        sessionFile = FileDialogUtils.chooseFile("Save Session",
+        File sessionFile = FileDialogUtils.chooseFile("Save Session",
                 PreferencesManager.getPreferences().getLastTrackDirectory(),
                 new File(initFile),
                 FileDialogUtils.SAVE);
@@ -99,8 +94,16 @@ public class SaveSessionMenuAction extends MenuAction {
 
 
         String filePath = sessionFile.getAbsolutePath();
-        if (!filePath.toLowerCase().endsWith(".xml")) {
+        boolean addExtension = !filePath.toLowerCase(java.util.Locale.ROOT).endsWith(".xml");
+        if (addExtension) {
             sessionFile = new File(filePath + ".xml");
+        }
+        // Native dialogs only confirm the exact filename entered. Swing does not confirm.
+        if ((addExtension || Globals.FORCE_SWING_DIALOG) && sessionFile.exists()
+                && JOptionPane.showConfirmDialog(igv.getMainFrame(),
+                "Replace the existing session?\n" + sessionFile.getAbsolutePath(),
+                "Save Session", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+            return;
         }
 
         igv.setStatusBarMessage("Saving session to " + sessionFile.getAbsolutePath());

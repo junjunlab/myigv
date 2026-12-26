@@ -123,8 +123,10 @@ column spans roughly ``-1.99 … +2.00`` (min ``-1.9856``, max ``1.9951``); the
 four interval+value tracks (Points / Lines / Histogram / Rectangles) are all
 rendered from this one file.
 
-``hg38_genes.bed`` is another already-real example: ``labels_ring.png`` and
-``labels_zoom.png`` are rendered straight from it by ``LabelsProbe.java``.
+``hg38_genes.bed`` is another already-real example: ``labels_ring.png`` is
+rendered straight from it by ``LabelsProbe.java``, and ``labels_zoom.png`` by
+``LabelsZoomProbe.java`` (the same 900x900 label ring rasterised at 2x device
+resolution and cropped to the 702x864 zoom window).
 The names on the ring follow column 4 in file order (``MTHFR``, ``ARID1A``,
 ``F3``, ``NRAS``, ``FLG`` …), and later rows such as ``PIK3CA`` (row 22),
 ``TP53`` (row 84) and ``BRCA1`` (row 90) all come from this same 100-row file

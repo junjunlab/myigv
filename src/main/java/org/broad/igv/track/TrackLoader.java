@@ -459,6 +459,11 @@ public class TrackLoader {
 
     private void loadBedPEFile(ResourceLocator locator, List<Track> newTracks, Genome genome) throws IOException {
         BedPEParser.Dataset features = BedPEParser.parse(locator, genome);
+        if (features.skipped > 0 && !org.broad.igv.Globals.isHeadless() && IGV.hasInstance()) {
+            javax.swing.SwingUtilities.invokeLater(() -> org.broad.igv.ui.util.MessageUtils.showMessage(
+                    "BEDPE: loaded " + features.features.size() + " records. Skipped " + features.skipped
+                            + " invalid rows. See the log for examples."));
+        }
         newTracks.add(new InteractionTrack(locator, features, genome));
     }
 

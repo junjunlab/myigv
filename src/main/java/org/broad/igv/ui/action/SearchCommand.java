@@ -82,6 +82,11 @@ public class SearchCommand implements Runnable {
      * keeps showing "SOX1" instead of being replaced by a genomic coordinate string.
      */
     private java.util.function.Consumer<String> geneNameConsumer;
+    private boolean followInCircularView;
+
+    public void setFollowInCircularView(boolean follow) {
+        followInCircularView = follow;
+    }
 
     /**
      * Don't rewrite the search box when a search resolves to more genes than this.
@@ -113,8 +118,41 @@ public class SearchCommand implements Runnable {
 
     public void run() {
         List<SearchResult> results = runSearch(searchString);
+        if (GeneSearchSources.getSelected() != null && results.size()>1 && geneNameConsumer!=null) {
+            var symbols=new java.util.HashSet<String>();
+            boolean ambiguous=results.stream().filter(r->r.type==ResultType.FEATURE)
+                    .anyMatch(r->!symbols.add(r.getShortName()));
+            if (ambiguous || results.size()>GENE_INDEX_SEARCH_LIMIT) {
+                javax.swing.SwingUtilities.invokeLater(()->chooseMatches(results));
+                return;
+            }
+        }
         showSearchResult(results);
         reportResolvedGeneNames(results);
+    }
+
+    private void chooseMatches(List<SearchResult> hits) {
+        String[] labels=hits.stream().map(r -> {
+            if (r.feature instanceof org.broad.igv.feature.BasicFeature f) {
+                return f.getName()+"  ·  "+java.util.Objects.toString(f.getIdentifier(),"")+"  ·  "
+                        +r.locus+"  "+f.getStrand().toShortString();
+            }
+            return java.util.Objects.toString(r.locus,"Unresolved");
+        }).toArray(String[]::new);
+        var choices=new javax.swing.JList<>(labels);
+        choices.setVisibleRowCount(Math.min(12,hits.size()));
+        choices.setSelectionInterval(0,Math.min(hits.size(),GENE_INDEX_SEARCH_LIMIT)-1);
+        Object[] form={"Select the loci to display (up to "+GENE_INDEX_SEARCH_LIMIT+").",
+                new javax.swing.JScrollPane(choices)};
+        if(javax.swing.JOptionPane.showConfirmDialog(IGV.getInstance().getMainFrame(),form,
+                "Gene matches",javax.swing.JOptionPane.OK_CANCEL_OPTION)!=javax.swing.JOptionPane.OK_OPTION)return;
+        var selected=java.util.Arrays.stream(choices.getSelectedIndices()).mapToObj(hits::get).toList();
+        if(selected.isEmpty() || selected.size()>GENE_INDEX_SEARCH_LIMIT) {
+            MessageUtils.showMessage("Select between 1 and "+GENE_INDEX_SEARCH_LIMIT+" loci.");
+            return;
+        }
+        showSearchResult(selected);
+        reportResolvedGeneNames(selected);
     }
 
     /**
@@ -195,11 +233,7 @@ public class SearchCommand implements Runnable {
 
         searchString = searchString.replace("\"", "");
 
-        // Support comma / semicolon delimited gene lists, e.g. "SOX1,SOX2,SOX3" or "BRCA1;TP53".
-        // Do NOT split on commas when the string contains a colon, since locus coordinates use commas
-        // as thousands separators (e.g. chr1:1,000,000-2,000,000) and must be kept intact as one token.
-        String tokenized = searchString.contains(":") ? searchString
-                : searchString.replace(';', ' ').replace(',', ' ');
+        String tokenized = separateQueries(searchString);
 
         // If the search string is space delimited see if it looks like a space delimited locus string (e.g. chr 100 200)
         String[] tokens = tokenized.split("\\s+");
@@ -267,21 +301,29 @@ public class SearchCommand implements Runnable {
      */
     private List<SearchResult> searchInGeneIndex(GeneSearchIndex index, String token) {
 
-        // A locus string is never a gene name -- leave it to the normal parser
-        if (token.indexOf(':') >= 0) return null;
+
 
         List<SearchResult> results = new ArrayList<>();
 
         List<IGVNamedFeature> exact = index.exact(token);
         if (!exact.isEmpty()) {
-            results.add(new SearchResult(exact.get(0)));
+            for (IGVNamedFeature hit : exact) {
+                results.add(new SearchResult(hit));
+                if (results.size() >= GENE_INDEX_SEARCH_LIMIT) break;
+            }
             return results;
         }
 
+        if (token.indexOf(':') >= 0) return null;
         for (IGVNamedFeature feature : index.prefix(token, GENE_INDEX_SEARCH_LIMIT)) {
             results.add(new SearchResult(feature));
         }
         return results.isEmpty() ? null : results;
+    }
+
+    /** Preserve thousands separators in genomic coordinates, including mixed gene lists. */
+    public static String separateQueries(String input) {
+        return input.replace(';', ' ').replaceAll("(?<!\\d),|,(?!\\d{3}(?!\\d))", " ");
     }
 
     public void showSearchResult(List<SearchResult> results) {
@@ -344,7 +386,16 @@ public class SearchCommand implements Runnable {
                 if (res.type != ResultType.ERROR) {
                     // Use the gene/symbol name for feature hits so the gene list (regions) panel
                     // reads as a list of genes. Loci still use their coordinate string.
-                    loci.add(res.type == ResultType.FEATURE ? res.getShortName() : res.getLocus());
+                    GeneSearchIndex selected = GeneSearchSources.getSelected();
+                    if (res.type == ResultType.FEATURE && selected != null) {
+                        // A symbol can refer to several loci. Do not resolve it again via the
+                        // default genome annotation when constructing reference frames.
+                        if (selected.exact(res.getShortName()).size()>1)
+                            loci.add(res.chr + ":" + (res.start + 1) + "-" + res.end);
+                        else loci.add(res.getShortName());
+                    } else {
+                        loci.add(res.type == ResultType.FEATURE ? res.getShortName() : res.getLocus());
+                    }
                 } else {
                     message = message + res.getMessage() + "<br>";
                     showMessage = true;
@@ -359,6 +410,19 @@ public class SearchCommand implements Runnable {
             IGV.getInstance().repaint();
         }
 
+        if (success && followInCircularView && results.size() == 1 &&
+                referenceFrame == FrameManager.getDefaultFrame() && !FrameManager.isGeneListMode()) {
+            // Use the resolved frame, including the selected annotation, flanks and minimum span.
+            String chr = referenceFrame.getChrName();
+            double start = referenceFrame.getOrigin(), end = referenceFrame.getEnd();
+            UIUtilities.invokeOnEventThread(() -> {
+                if (genome == GenomeManager.getInstance().getCurrentGenome() && !FrameManager.isGeneListMode()
+                        && referenceFrame == FrameManager.getDefaultFrame()
+                        && java.util.Objects.equals(chr, referenceFrame.getChrName())) {
+                    IGV.getInstance().getContentPane().showCircularLocus(chr, start, end);
+                }
+            });
+        }
         if (success && recordHistory) {
             IGV.getInstance().getSession().getHistory().push(searchString, origZoom);
         }
@@ -431,19 +495,24 @@ public class SearchCommand implements Runnable {
             return result;
         }
 
-        //Check if we have an exact match for the feature name
-        List<Track> searchableTracks = IGV.getInstance().getAllTracks().stream().filter(Track::isSearchable).toList();
-        for (Track t : searchableTracks) {
-            NamedFeature match = t.search(token);
-            if (match != null) {
-                return new SearchResult(match);
+        // Track lookup and the web service need a running IGV instance.  Batch / headless
+        // callers (e.g. FigureBatch) have none -- leave the token unresolved instead of
+        // failing with "IGV has not been initialized".
+        if (IGV.hasInstance()) {
+            //Check if we have an exact match for the feature name
+            List<Track> searchableTracks = IGV.getInstance().getAllTracks().stream().filter(Track::isSearchable).toList();
+            for (Track t : searchableTracks) {
+                NamedFeature match = t.search(token);
+                if (match != null) {
+                    return new SearchResult(match);
+                }
             }
-        }
 
-        // Try the webservice
-        feat = searchWebservice(token);
-        if (feat != null) {
-            return new SearchResult(feat);
+            // Try the webservice
+            feat = searchWebservice(token);
+            if (feat != null) {
+                return new SearchResult(feat);
+            }
         }
 
 

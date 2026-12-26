@@ -33,13 +33,13 @@ import org.broad.igv.ui.IGV;
 import javax.swing.*;
 import java.io.*;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
+
 import java.util.zip.GZIPInputStream;
 
 /**
  * Helpers for reading gzip-compressed inputs "directly".  Plain gzip is not seekable, so it cannot
  * be indexed (.idx / .fai) in place.  For the formats that need random access (GTF/GFF annotations
- * and reference FASTA) we transparently decompress once to a sibling file and index that instead.
+ * and reference FASTA) we transparently decompress once to a versioned cache file and index that instead.
  * <p>
  * The decompressed file is reused on subsequent loads as long as it is at least as new as the
  * compressed source, so the cost is paid once.
@@ -105,11 +105,11 @@ public class GzipUtils {
     }
 
     /**
-     * Decompress a local .gz / .bgz file to a sibling file without the compression suffix, and
+     * Decompress a local .gz / .bgz file to a versioned cache file without the compression suffix, and
      * return the path of the uncompressed file.  Returns {@code path} unchanged when it is not a
      * local compressed file, when the content is not actually gzip, or when decompression fails.
      * <p>
-     * An existing sibling that is at least as new as the source is reused.
+     * Cache identity includes path, size and last modification time.
      */
     public static String decompressToSibling(String path) {
         if (path == null || !hasCompressionSuffix(path)) return path;
@@ -117,13 +117,16 @@ public class GzipUtils {
         File source = new File(path);
         if (!source.isFile() || !isGzip(source)) return path;
 
-        String targetPath = stripCompressionSuffix(path);
-        File target = new File(targetPath);
-        if (target.isFile() && target.length() > 0 && target.lastModified() >= source.lastModified()) {
-            return targetPath;
+        final File target, tmp;
+        try {
+            target = DerivedFiles.output(source, stripCompressionSuffix(source.getName()));
+            if (target.isFile() && target.length() > 0) return target.getPath();
+            tmp = Files.createTempFile(target.getParentFile().toPath(), "inflate-", ".part").toFile();
+        } catch (IOException e) {
+            log.error("Cannot prepare decompression cache", e);
+            return path;
         }
-
-        File tmp = new File(targetPath + ".tmp");
+        String targetPath = target.getPath();
         status("Decompressing " + source.getName() + " ...");
         log.info("Decompressing " + source.getAbsolutePath() + " -> " + target.getAbsolutePath());
 
@@ -144,7 +147,7 @@ public class GzipUtils {
         }
 
         try {
-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            DerivedFiles.publish(tmp.toPath(), target.toPath());
         } catch (IOException e) {
             log.error("Could not move decompressed file into place: " + e.getMessage(), e);
             deleteQuietly(tmp);

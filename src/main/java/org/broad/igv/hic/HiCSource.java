@@ -75,6 +75,13 @@ public interface HiCSource extends AutoCloseable {
     /** @return contact count for a global bin pair; 0 when absent */
     double getValue(int binX, int binY);
 
+    /** Multipliers for a bounded selection, or fail explicitly if the file lacks this normalization. */
+    default double[] normalizationFactors(String chr, int[] selected, String method) throws IOException {
+        throw new IOException("No " + method + " weights for this matrix.");
+    }
+
+    default boolean hasReadErrors() { return false; }
+
     @Override
     void close() throws IOException;
 }

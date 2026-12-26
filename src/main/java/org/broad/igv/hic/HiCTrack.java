@@ -29,11 +29,12 @@ import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * IGV track that renders a Hi-C contact matrix.
@@ -154,28 +155,6 @@ public class HiCTrack extends AbstractTrack {
         this.legendPosition = (position == null ? LegendPosition.NONE : position);
     }
 
-    /** Colour limits for the current view, cached because sampling the matrix is not free. */
-    /** Identity of the colour limits for one view; shared by the renderer and the legend. */
-    private String limitsKey(String chr, double origin, double end, int width) {
-        // Deliberately not data.getBinSize(): with several facets visible the render thread
-        // switches resolution between panels, so that value drifts and the legend would keep
-        // re-sampling the matrix on the EDT. Width is what fixes the sampling grid.
-        return chr + "|" + (long) origin + "|" + (long) end + "|" + width + "|" + transform
-                + "|" + minValue + "|" + maxValue + "|" + forcedResolution;
-    }
-
-    private double[] limitsFor(String chr, double origin, double end, int width) {
-        String key = limitsKey(chr, origin, end, width);
-        double[] cached = limitsCache.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        double[] limits = HiCRenderer.colorLimits(data, chr, origin, end, end - origin,
-                minValue, maxValue, transform);
-        limitsCache.put(key, limits);
-        return limits;
-    }
-
     public HiCTransform getTransform() {
         return transform;
     }
@@ -288,8 +267,7 @@ public class HiCTrack extends AbstractTrack {
     /**
      * Background renderer. A whole-chromosome view can take ~1 s to inflate all the
      * blocks it needs, which is unacceptable on the event thread - the UI would freeze
-     * and clicks would be dropped. The last image stays on screen until the new one is
-     * ready.
+     * and clicks would be dropped. Only frames for the requested viewport may be displayed.
      */
     private static final ExecutorService RENDER_POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "hi-c-render");
@@ -304,66 +282,73 @@ public class HiCTrack extends AbstractTrack {
     /** Square display has already been given a square track height once. */
     private transient boolean squareHeightAdjusted;
 
-    /**
-     * Finished frames, one per view. A faceted session paints this same track instance once
-     * per panel, each with a different key. With a single slot the panels evicted each other,
-     * and every completion repainted all of them, so the losers were resubmitted forever -
-     * the "cannot stop flickering" report.
-     */
-    private transient final Map<String, BufferedImage> frameCache =
-            Collections.synchronizedMap(new LinkedHashMap<String, BufferedImage>(8, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, BufferedImage> eldest) {
-                    return size() > 8;
-                }
-            });
-
-    /** Last finished frame of any view, shown while a new one is still rendering. */
-    private transient volatile BufferedImage lastFrame;
-
-    /** Views whose render is queued or running; per key, so facets do not cancel each other. */
-    private transient final Set<String> pendingKeys =
-            Collections.synchronizedSet(new LinkedHashSet<>());
-
-    /** Bound on queued views: a drag repaints per pixel and only the newest ones matter. */
-    private static final int MAX_PENDING = 12;
+    private static final long IMAGE_BUDGET = Math.min(64L << 20, Runtime.getRuntime().maxMemory() / 32);
+    private transient final HiCRenderCache frameCache = new HiCRenderCache(IMAGE_BUDGET);
+    private transient final HiCRenderCache matrixCache = new HiCRenderCache(IMAGE_BUDGET);
+    private transient final HiCRenderCache.Requests pendingKeys = new HiCRenderCache.Requests(64);
 
     /**
-     * Marks {@code key} as queued. When more than {@link #MAX_PENDING} views are waiting the
-     * oldest is dropped; its task sees the key missing and returns without rendering, which
-     * keeps the supersede behaviour a single-slot pending key used to give us.
+     * Shared per-source matrix lock. Every reader of a {@link HiCSource} (this track's
+     * background renderer, {@link #renderToImage}, the circular panel's ring tiles and
+     * {@code FigureMath}) holds the READ lock while it samples the matrix; only a resolution
+     * change ({@code setBinSize} / {@code autoSelectBinSize}) takes the WRITE lock. Holding
+     * the coarse {@code synchronized (data)} monitor for a whole paint used to make the EDT
+     * wait seconds for a background render (much longer over SFTP); with readers sharing the
+     * read lock, only the short resolution switch is exclusive.
      */
-    private boolean enqueueRender(String key) {
-        synchronized (pendingKeys) {
-            if (!pendingKeys.add(key)) {
-                return false;
+    private static final Map<HiCSource, ReentrantReadWriteLock> DATA_LOCKS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    /** @return the lock guarding {@code data}, creating one on first use */
+    public static ReentrantReadWriteLock dataLock(HiCSource data) {
+        if (data == null) {
+            return new ReentrantReadWriteLock();
+        }
+        synchronized (DATA_LOCKS) {
+            ReentrantReadWriteLock lock = DATA_LOCKS.get(data);
+            if (lock == null) {
+                lock = new ReentrantReadWriteLock();
+                DATA_LOCKS.put(data, lock);
             }
-            while (pendingKeys.size() > MAX_PENDING) {
-                java.util.Iterator<String> it = pendingKeys.iterator();
-                it.next();
-                it.remove();
-            }
-            return true;
+            return lock;
         }
     }
 
-    /** Matrix-only images, one per view (see frameCache). */
-    private transient final Map<String, BufferedImage> matrixCache =
-            Collections.synchronizedMap(new LinkedHashMap<String, BufferedImage>(8, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, BufferedImage> eldest) {
-                    return size() > 8;
-                }
-            });
+    /** Background matrix renders currently queued or running for this track. */
+    private final transient AtomicInteger backgroundRenders = new AtomicInteger();
 
-    /** Colour limits per view, sampled off the EDT by the renderer. */
-    private transient final Map<String, double[]> limitsCache =
-            Collections.synchronizedMap(new LinkedHashMap<String, double[]>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, double[]> eldest) {
-                    return size() > 16;
-                }
-            });
+    /** Notified on the EDT whenever a background frame finishes, so deferred views can redraw. */
+    private final transient CopyOnWriteArrayList<Runnable> frameListeners = new CopyOnWriteArrayList<>();
+
+    /**
+     * @return true while this track has a background matrix render queued or running; the
+     *         circular panel uses this to skip (and retry later) instead of blocking the EDT
+     */
+    public boolean isRenderingInBackground() {
+        return backgroundRenders.get() > 0;
+    }
+
+    public void addFrameListener(Runnable listener) {
+        if (listener != null) {
+            frameListeners.addIfAbsent(listener);
+        }
+    }
+
+    public void removeFrameListener(Runnable listener) {
+        if (listener != null) {
+            frameListeners.remove(listener);
+        }
+    }
+
+    private void notifyFrameFinished() {
+        for (Runnable listener : frameListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException e) {
+                log.warn("Hi-C frame listener failed", e);
+            }
+        }
+    }
 
     /** Cached colour ramp of the legend bar, keyed by size and limits. */
     private transient BufferedImage rampImage;
@@ -371,7 +356,7 @@ public class HiCTrack extends AbstractTrack {
 
     private static String rampSignature(double vmin, double vmax,
                                         HiCColorScale.Palette palette, int[][] anchors) {
-        return vmin + "|" + vmax + "|" + palette + "|" + (anchors == null ? 0 : anchors.length)
+        return vmin + "|" + vmax + "|" + palette + "|" + java.util.Arrays.deepToString(anchors)
                 + "|" + (anchors == null ? 0 : java.util.Arrays.deepHashCode(anchors));
     }
 
@@ -425,104 +410,142 @@ public class HiCTrack extends AbstractTrack {
         final int[][] anchors = customAnchors;
         final boolean renderFlipped = flipped;
 
-        final String matrixKey = chr + "|" + (long) origin + "|" + (long) end + "|" + w + "|" + h
+        final int renderResolution = forcedResolution;
+        final String matrixKey = chr + "|" + origin + "|" + end + "|" + w + "|" + h
                 + "|" + renderMode + "|" + renderDepth + "|" + renderRatio + "|" + minV + "|" + maxV
                 + "|" + renderTransform + "|" + forcedResolution
-                + "|" + renderPalette + "|" + (anchors == null ? 0 : anchors.length)
+                + "|" + renderPalette + "|" + java.util.Arrays.deepToString(anchors)
                 + "|" + dw + "x" + dh;
         final String key = matrixKey + "|" + overlaySignature() + "|" + renderFlipped;
 
-        BufferedImage hit = frameCache.get(key);
-        if (hit != null && hit.getWidth() == dw && hit.getHeight() == dh) {
-            g.drawImage(hit, rect.x, rect.y, w, h, null);
+        var hit = frameCache.get(key);
+        if (hit != null) {
+            pendingKeys.supersede(context.getReferenceFrame(), key);
+            g.drawImage(hit.image(), rect.x, rect.y, w, h, null);
         } else {
-            if (enqueueRender(key)) {
-                RENDER_POOL.submit(() -> {
-                    boolean handedOff = false;
-                    try {
-                        // Another request for this exact view already replaced the frame (or
-                        // the track was unloaded); nothing left to do.
-                        if (!pendingKeys.contains(key)) {
-                            return;
-                        }
-                        // Resolution has to match the zoom level, otherwise a whole-chromosome
-                        // view samples ~30 bins per pixel and the matrix looks striped.
-                        double bpPerPixel = (end - origin) / Math.max(1, w);
-                        if (forcedResolution > 0) {
-                            data.setBinSize(forcedResolution);
-                        } else {
-                            data.autoSelectBinSize(bpPerPixel, w);
-                        }
-
-                        BufferedImage base = matrixCache.get(matrixKey);
-                        double[] usedLimits = null;
-                        if (base == null || base.getWidth() != dw || base.getHeight() != dh) {
-                            base = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
-                            if (renderMode == Mode.TRIANGLE) {
-                                usedLimits = HiCRenderer.paintTriangle(base, data, chr, origin, end,
-                                        renderDepth, renderRatio, minV, maxV, renderTransform,
-                                        renderPalette, anchors);
-                            } else {
-                                usedLimits = HiCRenderer.paintSquare(base, data, chr, origin, end,
-                                        minV, maxV, renderTransform, renderPalette, anchors);
+            Object ticket = pendingKeys.begin(context.getReferenceFrame(), key);
+            if (ticket != null) {
+                backgroundRenders.incrementAndGet();
+                try {
+                    RENDER_POOL.submit(() -> {
+                        boolean handedOff = false;
+                        try {
+                            // Another request for this exact view already replaced the frame (or
+                            // the track was unloaded); nothing left to do.
+                            if (!pendingKeys.current(key, ticket)) {
+                                return;
                             }
-                            matrixCache.put(matrixKey, base);
-                        }
+                            // Resolution has to match the zoom level, otherwise a whole-chromosome
+                            // view samples ~30 bins per pixel and the matrix looks striped.
+                            double bpPerPixel = (end - origin) / Math.max(1, w);
+                            ReentrantReadWriteLock dataLock = dataLock(data);
+                            ReentrantReadWriteLock.ReadLock readLock = dataLock.readLock();
+                            ReentrantReadWriteLock.WriteLock writeLock = dataLock.writeLock();
+                            boolean done = false;
+                            for (int attempt = 0; attempt < 3 && !done; attempt++) {
+                                // Pick the bin size under the exclusive write lock, then downgrade
+                                // to the shared read lock and keep it for the whole paint. Other
+                                // readers (ring tiles, FigureMath, image export) can then sample the
+                                // same source concurrently, but no resolution switch can land in
+                                // the middle of this matrix.
+                                int selected;
+                                writeLock.lock();
+                                try {
+                                    if (!pendingKeys.current(key, ticket)) return;
+                                    if (renderResolution > 0) {
+                                        data.setBinSize(renderResolution);
+                                    } else {
+                                        data.autoSelectBinSize(bpPerPixel, w);
+                                    }
+                                    selected = data.getBinSize();
+                                    readLock.lock();   // downgrade: cannot block while we own write
+                                } finally {
+                                    writeLock.unlock();
+                                }
+                                try {
+                                    if (!pendingKeys.current(key, ticket)) return;
+                                    if (data.getBinSize() != selected) {
+                                        continue;      // another view changed it; select again
+                                    }
 
-                        // Composite: matrix + overlays, so restyling only redraws the strokes.
-                        BufferedImage img = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
-                        Graphics2D composite = img.createGraphics();
-                        composite.drawImage(base, 0, 0, null);
-                        composite.dispose();
-                        paintDomainOverlays(img, chr, origin, end, dw, dh, renderMode, renderRatio);
+                                    var matrix = matrixCache.get(matrixKey);
+                                    if (matrix == null) {
+                                        if (!pendingKeys.current(key, ticket)) return;
+                                        BufferedImage base = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+                                        double[] usedLimits;
+                                        if (renderMode == Mode.TRIANGLE) {
+                                            usedLimits = HiCRenderer.paintTriangle(base, data, chr, origin, end,
+                                                    renderDepth, renderRatio, minV, maxV, renderTransform,
+                                                    renderPalette, anchors);
+                                        } else {
+                                            usedLimits = HiCRenderer.paintSquare(base, data, chr, origin, end,
+                                                    minV, maxV, renderTransform, renderPalette, anchors);
+                                        }
+                                        if (!pendingKeys.current(key, ticket)) return;
+                                        matrix = new HiCRenderCache.Frame(base, usedLimits);
+                                        matrixCache.put(matrixKey, matrix);
+                                    }
 
-                        // Mirror the finished composite rather than the geometry. The matrix and
-                        // every overlay flip together, so a BED bound *after* flipping is aligned
-                        // automatically and HiCDomainOverlay needs no knowledge of the orientation.
-                        final BufferedImage frame;
-                        if (renderFlipped) {
-                            frame = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
-                            Graphics2D mirror = frame.createGraphics();
-                            mirror.drawImage(img, 0, dh, dw, -dh, null);
-                            mirror.dispose();
-                        } else {
-                            frame = img;
-                        }
+                                    // Composite: matrix + overlays, so restyling only redraws the strokes.
+                                    BufferedImage img = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+                                    Graphics2D composite = img.createGraphics();
+                                    composite.drawImage(matrix.image(), 0, 0, null);
+                                    composite.dispose();
+                                    paintDomainOverlays(img, chr, origin, end, dw, dh, renderMode, renderRatio);
 
-                        final double[] limitsForLegend = usedLimits;
-                        SwingUtilities.invokeLater(() -> {
-                            if (limitsForLegend != null) {
-                                // Publish the limits the image was actually drawn with, so the
-                                // legend never re-samples the matrix on the EDT (that sampling
-                                // inflates .hic blocks and used to stall the UI) and can never
-                                // disagree with the colours on screen.
-                                limitsCache.put(limitsKey(chr, origin, end, w), limitsForLegend);
+                                    // Mirror the finished composite rather than the geometry. The matrix and
+                                    // every overlay flip together, so a BED bound *after* flipping is aligned
+                                    // automatically and HiCDomainOverlay needs no knowledge of the orientation.
+                                    final BufferedImage frame;
+                                    if (renderFlipped) {
+                                        frame = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+                                        Graphics2D mirror = frame.createGraphics();
+                                        mirror.drawImage(img, 0, dh, dw, -dh, null);
+                                        mirror.dispose();
+                                    } else {
+                                        frame = img;
+                                    }
+
+                                    var ready = new HiCRenderCache.Frame(frame, matrix.limits());
+                                    SwingUtilities.invokeLater(() -> {
+                                        if (!pendingKeys.finish(key, ticket)) return;
+                                        frameCache.put(key, ready);
+                                        repaintSelf();
+                                    });
+                                    handedOff = true;
+                                    done = true;
+                                } finally {
+                                    readLock.unlock();
+                                }
                             }
-                            frameCache.put(key, frame);
-                            lastFrame = frame;
-                            pendingKeys.remove(key);
-                            repaintSelf();
-                        });
-                        handedOff = true;
-                    } finally {
-                        if (!handedOff) {
-                            // Never leave a view marked as pending: after a supersede or a
-                            // failure it would never be rendered again.
-                            pendingKeys.remove(key);
+                        } finally {
+                            if (!handedOff) {
+                                // Never leave a view marked as pending: after a supersede or a
+                                // failure it would never be rendered again.
+                                pendingKeys.finish(key, ticket);
+                            }
+                            backgroundRenders.decrementAndGet();
+                            SwingUtilities.invokeLater(this::notifyFrameFinished);
                         }
-                    }
-                });
+                    });
+                } catch (RuntimeException rejected) {
+                    backgroundRenders.decrementAndGet();
+                    pendingKeys.finish(key, ticket);
+                    throw rejected;
+                }
             }
-            // Show the most recent finished frame while the new one is being computed.
-            BufferedImage fallback = lastFrame;
-            if (fallback != null) {
-                g.drawImage(fallback, rect.x, rect.y, w, h, null);
-            }
+            g.setColor(Color.GRAY);
+            g.drawString("Loading Hi-C…", rect.x + 6, rect.y + 16);
         }
+        if (data.hasReadErrors()) {
+            g.setColor(new Color(175, 45, 25));
+            g.drawString("Read error • grey cells unavailable", rect.x + 6, rect.y + h - 5);
+        }
+        if (hit == null) return;
 
         // The legend is drawn outside the cached image: it stays upright when the plot is
         // flipped, and changing its position never forces a matrix re-render.
-        paintColorLegend(g, rect, chr, origin, end);
+        paintColorLegend(g, rect, hit.limits());
 
         g.setColor(new Color(200, 200, 200));
         g.drawRect(rect.x, rect.y, rect.width - 1, rect.height - 1);
@@ -569,12 +592,10 @@ public class HiCTrack extends AbstractTrack {
     }
 
     /** Vertical colour bar matching the palette and value transform used for the matrix. */
-    private void paintColorLegend(Graphics2D g, Rectangle rect, String chr,
-                                  double origin, double end) {
+    private void paintColorLegend(Graphics2D g, Rectangle rect, double[] limits) {
         if (legendPosition == LegendPosition.NONE || data == null || rect.width < 80) {
             return;
         }
-        double[] limits = limitsFor(chr, origin, end, rect.width);
         if (limits == null || !(limits[1] > limits[0])) {
             return;
         }
@@ -666,12 +687,21 @@ public class HiCTrack extends AbstractTrack {
      */
     public BufferedImage renderToImage(String chr, double origin, double end, int width, int height) {
         BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-        if (mode == Mode.TRIANGLE) {
-            HiCRenderer.paintTriangle(img, data, chr, origin, end, depth, heightRatio,
-                    minValue, maxValue, transform, palette, customAnchors);
-        } else {
-            HiCRenderer.paintSquare(img, data, chr, origin, end, minValue, maxValue,
-                    transform, palette, customAnchors);
+        // Same lock protocol as the background renderer and the circular view: exports sample the
+        // matrix under the shared read lock so they never race with a resolution switch or a
+        // concurrent render of the same source.
+        ReentrantReadWriteLock.ReadLock readLock = dataLock(data).readLock();
+        readLock.lock();
+        try {
+            if (mode == Mode.TRIANGLE) {
+                HiCRenderer.paintTriangle(img, data, chr, origin, end, depth, heightRatio,
+                        minValue, maxValue, transform, palette, customAnchors);
+            } else {
+                HiCRenderer.paintSquare(img, data, chr, origin, end, minValue, maxValue,
+                        transform, palette, customAnchors);
+            }
+        } finally {
+            readLock.unlock();
         }
         if (flipped) {
             BufferedImage mirror = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
@@ -1356,47 +1386,195 @@ public class HiCTrack extends AbstractTrack {
 
     /** Session restore may run before the BED tracks exist, so binding is resolved lazily. */
     private void resolveTrack(HiCDomainOverlay ov) {
-        if (ov.getTrack() != null || !IGV.hasInstance()) {
+        if (ov == null || !IGV.hasInstance()) {
             return;
         }
-        for (Track t : IGV.getInstance().getAllTracks()) {
-            if (!(t instanceof FeatureTrack)) {
-                continue;
+        List<Track> tracks = IGV.getInstance().getAllTracks();
+        if (ov.getTrack() != null) {
+            for (Track t : tracks) {
+                if (t == ov.getTrack()) {
+                    return;     // still attached to a live track
+                }
             }
-            if (ov.getTrackName() != null && ov.getTrackName().equals(t.getName())) {
-                final FeatureTrack featureTrack = (FeatureTrack) t;
-                ov.setTrack(featureTrack);
-                SwingUtilities.invokeLater(() -> HiCDomainOverlay.acquire(featureTrack));
-                return;
+            // The instance saved with the overlay is gone (reload / SessionRelocation replaced
+            // the BED): drop the stale binding and resolve it again below.
+            final FeatureTrack stale = ov.getTrack();
+            ov.setTrack(null);
+            SwingUtilities.invokeLater(() -> HiCDomainOverlay.release(stale));
+        }
+        resolveOverlay(ov, tracks);
+    }
+
+    /**
+     * Bind an unbound overlay to the best matching feature track.
+     * <p>
+     * The file path is tried first (normalised, so a different separator or "." / ".." still
+     * matches). A session moved to another directory - or a BED replaced by
+     * SessionRelocation - changes every path, so when no path matches the overlay falls back
+     * to its track name / file name. That keeps the binding alive without mis-binding a
+     * same-named file when a path-matching track exists (the path pass always runs first).
+     *
+     * @return true when the overlay was bound
+     */
+    static boolean resolveOverlay(HiCDomainOverlay ov, List<? extends Track> tracks) {
+        if (ov == null || ov.getTrack() != null) {
+            return false;
+        }
+        FeatureTrack match = matchOverlayTrack(ov, tracks);
+        if (match == null) {
+            return false;
+        }
+        ov.setTrack(match);
+        SwingUtilities.invokeLater(() -> HiCDomainOverlay.acquire(match));
+        return true;
+    }
+
+    /** Best feature track for an overlay: normalised path first, then track / file name. */
+    static FeatureTrack matchOverlayTrack(HiCDomainOverlay ov, List<? extends Track> tracks) {
+        if (ov == null || tracks == null) {
+            return null;
+        }
+        String wantedPath = normalizePath(ov.getTrackPath());
+        if (wantedPath != null) {
+            for (Track t : tracks) {
+                if (t instanceof FeatureTrack && wantedPath.equals(normalizePath(pathOf(t)))) {
+                    return (FeatureTrack) t;
+                }
             }
         }
+        if (!hasText(ov.getTrackName()) && wantedPath == null) {
+            return null;
+        }
+        for (Track t : tracks) {
+            if (t instanceof FeatureTrack && nameMatches(ov, t)) {
+                return (FeatureTrack) t;
+            }
+        }
+        return null;
     }
 
     private HiCDomainOverlay findOverlay(Track track) {
-        String trackPath = null;
-        try {
-            ResourceLocator locator = track.getResourceLocator();
-            trackPath = locator == null ? null : locator.getPath();
-        } catch (RuntimeException ignored) {
-            // tracks without a locator are matched by name only
+        // The same candidate list resolveTrack() binds against, so the menu checkbox and the
+        // drawn outline always agree (path match wins over same-named files in other folders).
+        return findOverlayIn(domainOverlays, track, collectFeatureTracks());
+    }
+
+    static HiCDomainOverlay findOverlayIn(List<HiCDomainOverlay> overlays, Track track) {
+        return findOverlayIn(overlays, track, null);
+    }
+
+    /**
+     * Overlay attached to a menu track: same instance first, then the same (normalised) path,
+     * then a name fallback for overlays that are still unbound or whose bound track is stale.
+     * The path pass wins over the name pass, so two files with the same name in different
+     * directories keep their own overlays; the name pass resolves to the same track the lazy
+     * binding would pick, keeping the menu checkbox consistent with what gets drawn.
+     */
+    static HiCDomainOverlay findOverlayIn(List<HiCDomainOverlay> overlays, Track track,
+                                          List<? extends Track> candidates) {
+        if (overlays == null || overlays.isEmpty() || track == null) {
+            return null;
         }
-        for (HiCDomainOverlay ov : domainOverlays) {
+        for (HiCDomainOverlay ov : overlays) {
             if (ov.getTrack() == track) {
                 return ov;
             }
-            // The bound instance can differ from the one the panel shows (session restore,
-            // "Reload session", two FeatureTracks for one file). Fall back to the file path so
-            // the menu checkbox and removeOverlay always agree with what is actually drawn.
-            if (trackPath != null && ov.getTrackPath() != null && !ov.getTrackPath().isEmpty()
-                    && trackPath.equals(ov.getTrackPath())) {
-                return ov;
+        }
+        String trackPath = normalizePath(pathOf(track));
+        if (trackPath != null) {
+            for (HiCDomainOverlay ov : overlays) {
+                if (trackPath.equals(normalizePath(ov.getTrackPath()))) {
+                    return ov;
+                }
             }
-            if (ov.getTrack() == null && ov.getTrackName() != null
-                    && ov.getTrackName().equals(track.getName())) {
+        }
+        // The bound instance can differ from the one the panel shows (session restore,
+        // "Reload session", two FeatureTracks for one file, SessionRelocation). Fall back to
+        // the name only for overlays that are not claimed by another live track, and resolve
+        // that name against the candidate list exactly like resolveOverlay() does.
+        boolean haveCandidates = candidates != null && !candidates.isEmpty();
+        for (HiCDomainOverlay ov : overlays) {
+            boolean unbound = ov.getTrack() == null;
+            boolean stale = !unbound && isStaleOverlayBinding(ov.getTrack());
+            if (!unbound && !stale) {
+                continue;
+            }
+            if (haveCandidates) {
+                if (matchOverlayTrack(ov, candidates) == track) {
+                    return ov;
+                }
+            } else if (nameMatches(ov, track)) {
                 return ov;
             }
         }
         return null;
+    }
+
+    private static boolean isStaleOverlayBinding(FeatureTrack bound) {
+        if (bound == null || !IGV.hasInstance()) {
+            return false;
+        }
+        for (Track t : IGV.getInstance().getAllTracks()) {
+            if (t == bound) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasText(String s) {
+        return s != null && !s.isBlank();
+    }
+
+    /** Absolute, normalised form of a resource path, or null when blank / unusable. */
+    private static String normalizePath(String path) {
+        if (!hasText(path)) {
+            return null;
+        }
+        String trimmed = path.trim();
+        try {
+            return java.nio.file.Path.of(trimmed).toAbsolutePath().normalize().toString();
+        } catch (RuntimeException e) {
+            return trimmed.replace('\\', '/');
+        }
+    }
+
+    private static String pathOf(Track track) {
+        if (track == null) {
+            return null;
+        }
+        try {
+            ResourceLocator locator = track.getResourceLocator();
+            return locator == null ? null : locator.getPath();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String fileNameOf(String path) {
+        String norm = normalizePath(path);
+        if (norm == null) {
+            return null;
+        }
+        int sep = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
+        return sep >= 0 ? norm.substring(sep + 1) : norm;
+    }
+
+    /** Track-name or file-name equality between an overlay and a candidate feature track. */
+    private static boolean nameMatches(HiCDomainOverlay ov, Track track) {
+        String ovName = ov.getTrackName();
+        String trackName = track.getName();
+        String ovFile = fileNameOf(ov.getTrackPath());
+        String trackFile = fileNameOf(pathOf(track));
+        if (hasText(ovName)) {
+            if (ovName.equals(trackName) || ovName.equals(trackFile)) {
+                return true;
+            }
+        }
+        if (trackName != null && trackName.equals(ovFile)) {
+            return true;
+        }
+        return ovFile != null && ovFile.equals(trackFile);
     }
 
     private void addOverlay(FeatureTrack track) {
@@ -1558,10 +1736,8 @@ public class HiCTrack extends AbstractTrack {
         domainOverlays.clear();
 
         frameCache.clear();
-        lastFrame = null;
         pendingKeys.clear();
         matrixCache.clear();
-        limitsCache.clear();
         rampImage = null;
         rampKey = "";
 
@@ -1582,6 +1758,8 @@ public class HiCTrack extends AbstractTrack {
     public void marshalXML(Document document, Element element) {
         super.marshalXML(document, element);
         element.setAttribute("mode", mode.name());
+        if (Double.isFinite(minValue)) element.setAttribute("hicMin", Double.toString(minValue));
+        if (Double.isFinite(maxValue)) element.setAttribute("hicMax", Double.toString(maxValue));
         element.setAttribute("flipped", String.valueOf(flipped));
         element.setAttribute("legendPosition", legendPosition.name());
         if (!Double.isNaN(depth)) {
@@ -1619,6 +1797,10 @@ public class HiCTrack extends AbstractTrack {
     @Override
     public void unmarshalXML(Element element, Integer version) {
         super.unmarshalXML(element, version);
+        try {
+            minValue = element.hasAttribute("hicMin") ? Double.parseDouble(element.getAttribute("hicMin")) : Double.NaN;
+            maxValue = element.hasAttribute("hicMax") ? Double.parseDouble(element.getAttribute("hicMax")) : Double.NaN;
+        } catch (NumberFormatException e) { minValue = maxValue = Double.NaN; }
 
         // Re-restoring a session must not leak references: every overlay released here would
         // otherwise keep its BED track hidden forever (uses never drops back to zero).

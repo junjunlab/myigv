@@ -63,6 +63,24 @@ public class SshFileBrowserDialog extends JDialog {
 
     private ChannelSftp channel;
     private String currentPath = ".";
+    private int requestId;
+    private static final Map<String,java.util.LinkedHashSet<String>> favorites = new HashMap<>();
+    private static final Map<String,java.util.LinkedList<String>> recent = new HashMap<>();
+    private String accountKey() { return user + "@" + host + ":" + port; }
+
+    private void locations(JButton owner) {
+        var pins = favorites.computeIfAbsent(accountKey(), k -> new java.util.LinkedHashSet<>());
+        JPopupMenu menu = new JPopupMenu();
+        menu.add(pins.contains(currentPath) ? "Unpin this directory" : "Pin this directory").addActionListener(e -> {
+            if (!pins.remove(currentPath)) pins.add(currentPath);
+        });
+        menu.addSeparator();
+        for (String dir : pins) menu.add("★ " + dir).addActionListener(e -> loadDirectory(dir));
+        menu.addSeparator();
+        for (String dir : recent.getOrDefault(accountKey(), new java.util.LinkedList<>()))
+            if (!pins.contains(dir)) menu.add(dir).addActionListener(e -> loadDirectory(dir));
+        menu.show(owner,0,owner.getHeight());
+    }
     private List<ChannelSftp.LsEntry> lastEntries = new ArrayList<>();
     private final List<String> selectedPaths = new ArrayList<>();
 
@@ -92,6 +110,13 @@ public class SshFileBrowserDialog extends JDialog {
         top.add(pathField, BorderLayout.CENTER);
 
         JPanel topRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JButton places = new JButton("Places");
+        places.setToolTipText("Pinned and recent directories for this account during this run");
+        places.addActionListener(e -> locations(places));
+        topRight.add(places);
+        JButton reload = new JButton("Refresh");
+        reload.addActionListener(e -> { dirCache.clear(); loadDirectory(currentPath); });
+        topRight.add(reload);
         topRight.add(accountsButton);
         topRight.add(upButton);
         top.add(topRight, BorderLayout.EAST);
@@ -254,11 +279,13 @@ public class SshFileBrowserDialog extends JDialog {
     }
 
     private void loadDirectory(String path) {
+        final int request = ++requestId;
         final String target = (path == null || path.isBlank()) ? "." : path;
 
         // Serve a previously listed directory straight from the cache: no round trip, no wait.
         List<ChannelSftp.LsEntry> cached = dirCache.get(target);
         if (cached != null) {
+            openButton.setEnabled(true);
             currentPath = target;
             pathField.setText(target);
             lastEntries = cached;
@@ -292,6 +319,7 @@ public class SshFileBrowserDialog extends JDialog {
 
             @Override
             protected void done() {
+                if (request!=requestId) return;
                 openButton.setEnabled(true);
                 if (failure != null) {
                     statusLabel.setForeground(new Color(0xB3, 0x26, 0x1E));
@@ -299,6 +327,9 @@ public class SshFileBrowserDialog extends JDialog {
                     return;
                 }
                 currentPath = canonical;
+                var history = recent.computeIfAbsent(accountKey(), k -> new java.util.LinkedList<>());
+                history.remove(canonical); history.addFirst(canonical);
+                if (history.size()>12) history.removeLast();
                 pathField.setText(canonical);
                 lastEntries = entries;
                 dirCache.put(canonical, entries);

@@ -75,6 +75,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Circular / ring genome view, drawn in the classic Circos ideogram style, with configurable
@@ -94,7 +96,7 @@ import java.util.concurrent.Executors;
  * Circos {@code draw_ticks}: {@code orientation=out} puts labels outside the band, and
  * {@code label_tangential} keeps them parallel to the circle.</p>
  */
-public class CircularViewPanel extends JPanel implements IGVEventObserver {
+public class CircularViewPanel extends JPanel implements IGVEventObserver, CircularExporter.Figure {
 
     private static final int MARGIN = 56;   // room for labels outside the ring
 
@@ -183,6 +185,9 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         public double  linkArrowWidth = 1.7;
         /** Cap on the number of links drawn per frame (Circos {@code record_limit}). */
         public int     linkRecordLimit = 5000;
+        public boolean independentHiC = false;
+        public String centerTitle = "";
+        public String chromosomeOrder = "";
         public boolean linkColorByChromosome = false;
         /** Anchor links inside the stacked ring bands instead of on top of them. */
         public boolean linkEndsInsideTracks = true;
@@ -242,6 +247,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
 
         public CircularSettings copy() {
             CircularSettings s = new CircularSettings();
+            s.independentHiC = independentHiC; s.centerTitle = centerTitle; s.chromosomeOrder = chromosomeOrder;
             s.showAxis = showAxis; s.minorTicksPerMajor = minorTicksPerMajor;
             s.showTicks = showTicks; s.showTickLabels = showTickLabels;
             s.tickLabelsOutside = tickLabelsOutside; s.tickSpacingMb = tickSpacingMb;
@@ -302,6 +308,8 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
 
     /** Per-chromosome visible bp window (Shift+wheel in "All" mode); absent = whole chromosome. */
     private final Map<String, double[]> rangeZoom = new HashMap<>();
+    // A single-locus search must not crop the same chromosome in the All overview.
+    private final Map<String, double[]> singleZoom = new HashMap<>();
 
     private BufferedImage ringImage;
     private String ringKey;
@@ -310,6 +318,14 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     // ---- feature tracks drawn as concentric bands inside the ideogram ----
     private final List<Track> ringTracks = new ArrayList<>();
     private final Set<String> hiddenRingTracks = new HashSet<>();
+    private final java.util.Map<Track, String> trackKeys = java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private volatile long loadEpoch;
+    private final Set<String> readFailures = ConcurrentHashMap.newKeySet();
+
+    public String trackKey(Track t) {
+        return trackKeys.computeIfAbsent(t, ignored -> java.util.UUID.randomUUID().toString());
+    }
+
     private final Map<String, TrackRingConfig> ringConfig = new HashMap<>();
     private final Map<String, List<Feature>> featureCache = new ConcurrentHashMap<>();
     /** Resolved gene features for the current gene-list mode, keyed by gene name. */
@@ -319,33 +335,87 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     private final Set<String> dataPending = ConcurrentHashMap.newKeySet();
     /** Rendered Hi-C matrix tiles, keyed by track + sector window + every render parameter, so
      *  the contact matrix is never re-sampled on an ordinary EDT repaint. */
-    private final Map<String, BufferedImage> hicTileCache = new ConcurrentHashMap<>();
+    private final Map<String, BufferedImage> hicTileCache = new java.util.LinkedHashMap<>(32,0.75f,true);
+    private long tileBytes;
+    private void cacheTile(String key, BufferedImage image) {
+        hicTileCache.put(key, image);
+        tileBytes += 4L * image.getWidth() * image.getHeight();
+        long budget = Math.min(192L << 20, Runtime.getRuntime().maxMemory()/12);
+        var entries = hicTileCache.entrySet().iterator();
+        while (tileBytes > budget && hicTileCache.size()>1 && entries.hasNext()) {
+            var entry = entries.next();
+            BufferedImage old = entry.getValue();
+            tileBytes -= 4L * old.getWidth() * old.getHeight();
+            hicTileLimits.remove(entry.getKey());
+            entries.remove();
+        }
+    }
     /** Colour limits actually used for each rendered Hi-C tile. */
     private final Map<String, double[]> hicTileLimits = new ConcurrentHashMap<>();
+    private record ScaleSample(String track, String chr, double start, double end, int width,
+                               int resolution, double min, double max, HiCTransform transform) {}
+    private final Map<ScaleSample, double[]> scaleSamples = new java.util.LinkedHashMap<>(64, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<ScaleSample,double[]> entry) {
+            return size() > 512;
+        }
+    };
     /** Limits per visible Hi-C track, consumed by the legends drawn beside the ring. */
     private final Map<String, double[]> hicLimitsByTrack = new ConcurrentHashMap<>();
-    private static final int DATA_BINS = 300;                                    // bins per chromosome
+
+    /** Per-sector limits of the tiles drawn in the last rebuild (independent-sector legends).
+     *  Keyed like {@link #hicLimitsByTrack}, then by sector name (lastChrs order). */
+    private final Map<String, Map<String, double[]>> hicSectorLimits = new ConcurrentHashMap<>();
+
+    /** Hi-C tracks whose ring draw was deferred behind a background render; retried on frame end. */
+    private final Map<HiCTrack, Runnable> hicRetryHooks = new ConcurrentHashMap<>();
+    private javax.swing.Timer hiCLockRetryTimer;
+
+    /** True while {@link #renderTo} is drawing: image export must wait for locks instead of
+     *  deferring, so the exported figure always contains the Hi-C band. */
+    private boolean waitForHiCRender;
+
+    // ---- Export readiness freeze ----
+    /** Depth of active export freezes; > 0 stops new load submissions (see freezeExport). */
+    private final AtomicInteger exportFreezeDepth = new AtomicInteger();
+    /** Load epoch at which the current export snapshot was frozen. */
+    private volatile long exportSnapshotEpoch;
+    private static final int DATA_BINS = new int[]{150,300,900}[PerformanceSettings.QUALITY];                                    // bins per chromosome
     /** Fine, window-scoped bigWig bins recomputed on zoom (so a zoomed window is not a stretched
      *  coarse bin). Keyed by "track|chr|windowStart_windowEnd_binBp". */
-    private final Map<String, float[]> adaptiveCache = new ConcurrentHashMap<>();
+    private int visibleWindows;
+    private final Map<String, float[]> adaptiveCache = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(64, 0.75f, true) {
+                protected boolean removeEldestEntry(Map.Entry<String,float[]> e) {
+                    if (size() <= Math.max(visibleWindows, PerformanceSettings.WINDOWS)) return false;
+                    readFailures.remove(e.getKey());
+                    return true;
+                }
+            });
     private final Set<String> adaptivePending = ConcurrentHashMap.newKeySet();
     /** Target number of bins across the visible window when zoomed (resolution tracks the zoom). */
-    private static final int ADAPTIVE_BINS = 600;
-    private final Map<String, Integer> loadAttempts = new HashMap<>();
-    private final Map<String, Long> lastAttemptMs = new HashMap<>();
-    private final Map<String, Boolean> trackLoaded = new HashMap<>();
+    private static final int ADAPTIVE_BINS = new int[]{300,600,1800}[PerformanceSettings.QUALITY];
+    private final Map<String, Integer> loadAttempts = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastAttemptMs = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> trackLoaded = new ConcurrentHashMap<>();
     private javax.swing.Timer retryTimer;
-    private final ExecutorService featureLoader = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "circular-feature-loader");
-        t.setDaemon(true);
-        return t;
-    });
+    // Serialize reads within each stripe. Distinct tracks can progress independently.
+    private static final ExecutorService[] READERS = java.util.stream.IntStream.range(0, PerformanceSettings.WORKERS)
+            .mapToObj(i -> Executors.newSingleThreadExecutor(r -> {
+                Thread worker = new Thread(r, "circular-data-" + i);
+                worker.setDaemon(true);
+                return worker;
+            })).toArray(ExecutorService[]::new);
+
+    private static ExecutorService readerFor(Track t) {
+        return READERS[Math.floorMod(System.identityHashCode(t), READERS.length)];
+    }
 
     /** Per-track ring band configuration: fixed radial height (px), collapsed/expanded, colour. */
     public static class TrackRingConfig {
         public int heightPx = 26;
         /** Hi-C matrix bands are taller than a 26 px data band so the 2D warp stays legible. */
         public int hicHeightPx = 60;
+        public HiCTrack.LegendPosition legend;
         public boolean expanded = false;
         /** When expanded, stack transcript rows from the outer (top) edge inward instead of the
          *  default inner (bottom) edge outward. */
@@ -405,9 +475,15 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         public enum Kind { LINKS, HEATMAP, LABELS, POINTS, LINES, HIST, RECT }
 
         public final Kind kind;
-        public final String name;      // file name, shown in the Data Tracks column
+        public String name;            // file name, shown in the Data Tracks column
         public final String path;      // full path, for tooltips / reload
         /** LINKS: the chords parsed from this file. Empty for HEATMAP layers. */
+        public boolean locked;
+        public HiCTrack.LegendPosition legend;
+        public Color overrideColor;
+        public double minimumScore = -Double.MAX_VALUE;
+        public long minimumDistance;
+        public long maximumDistance = Long.MAX_VALUE;
         public final List<RingLink> links = new ArrayList<>();
         /** HEATMAP: the matrix (only one heatmap ring exists at a time). */
         public GenomicHeatmap heatmap;
@@ -837,6 +913,12 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         invalidateRing();
     }
 
+    public void duplicateLayer(CircularLayer layer) {
+        layers.add(CircularProject.duplicate(layer));
+        syncLegacyHeatmap();
+        invalidateRing();
+    }
+
     /** Unload a layer (and, for a heatmap, its ring). */
     public void removeLayer(CircularLayer l) {
         if (l == null) return;
@@ -871,7 +953,18 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         List<RingLink> out = new ArrayList<>();
         for (CircularLayer l : layers) {
             if (l.kind != CircularLayer.Kind.LINKS || !l.visible) continue;
-            out.addAll(l.links);
+            for (RingLink link : l.links) {
+                long distance = Math.abs((long)link.start1 - link.start2);
+                if (link.score < l.minimumScore || (link.chr1.equals(link.chr2)
+                        && (distance < l.minimumDistance || distance > l.maximumDistance))) continue;
+                if (l.overrideColor == null) out.add(link);
+                else {
+                    RingLink copy = new RingLink(link.chr1, link.start1, link.end1, link.chr2, link.start2, link.end2);
+                    copy.color = l.overrideColor; copy.z = link.z; copy.score = link.score;
+                    copy.label = link.label; copy.thickness = link.thickness;
+                    out.add(copy);
+                }
+            }
         }
         return out;
     }
@@ -895,7 +988,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
      */
     public void refreshTrackLinks() {
         List<RingLink> links = new ArrayList<>();
-        IGV igv = IGV.getInstance();
+        IGV igv = IGV.hasInstance() ? IGV.getInstance() : null;
         if (igv != null) {
             for (Track t : igv.getAllTracks()) {
                 if (t instanceof InteractionTrack) {
@@ -1340,30 +1433,276 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     public CircularViewPanel() {
         setBackground(BG);
         setOpaque(true);
-        IGVEventBus.getInstance().subscribe(FrameManager.ChangeEvent.class, this);
-        IGVEventBus.getInstance().subscribe(org.broad.igv.event.RefreshEvent.class, this);
         addMouseWheelListener(this::handleWheel);
 
         // IGV loads feature tracks asynchronously; a fetch started too early returns empty.
         // If any shown chromosome still lacks a cached result, repaint so ensureFeaturesLoaded
         // retries it (with a cooldown), until data arrives or we give up.
         retryTimer = new javax.swing.Timer(1500, e -> {
-            if (ringTracks.isEmpty()) return;
+            if (ringTracks.isEmpty() || !isShowing()) return;
             Genome g = GenomeManager.getInstance().getCurrentGenome();
             if (g != null) ensureFeaturesLoaded(g);   // submissions only; data arrival triggers repaint
         });
         retryTimer.setRepeats(true);
+    }
+
+    @Override public void addNotify() {
+        super.addNotify();
+        IGVEventBus.getInstance().subscribe(FrameManager.ChangeEvent.class, this);
+        IGVEventBus.getInstance().subscribe(org.broad.igv.event.RefreshEvent.class, this);
         retryTimer.start();
+        ringKey = null;
+    }
+
+    @Override public void removeNotify() {
+        retryTimer.stop();
+        IGVEventBus.getInstance().unsubscribe(this);
+        resetPending();
+        ringImage = null;
+        scaleSamples.clear();
+        clearHiCRetryHooks();
+        invalidateHiCTiles();
+        super.removeNotify();
+    }
+
+    CircularProject snapshot(boolean template) {
+        CircularProject state = new CircularProject();
+        state.template = template;
+        state.settings = settings;
+        Genome g = GenomeManager.getInstance().getCurrentGenome();
+        state.genome = g == null ? null : g.getId();
+        if (!template) {
+            state.layers.addAll(layers);
+            state.zoom.putAll(zoom);
+            state.windows.putAll(rangeZoom);
+            state.singleWindows = new HashMap<>(singleZoom);
+        }
+        return state;
+    }
+
+    void apply(CircularProject state) {
+        // Existing menu listeners hold references to the settings object.
+        CircularProject.copyFields(state.settings, settings);
+        if (!state.template) {
+            resetGenomeCaches(GenomeManager.getInstance().getCurrentGenome());
+            zoom.clear(); zoom.putAll(state.zoom);
+            rangeZoom.clear(); rangeZoom.putAll(state.windows);
+            singleZoom.clear();
+            if (state.singleWindows != null) {
+                singleZoom.putAll(state.singleWindows);
+            } else if (!FrameManager.isGeneListMode() && !rangeZoom.isEmpty()) {
+                // Older projects used one shared map. Migrate the active single-chromosome view.
+                String active = FrameManager.getDefaultFrame().getChrName();
+                if (!Globals.CHR_ALL.equals(active) && rangeZoom.containsKey(active))
+                    singleZoom.put(active, rangeZoom.remove(active));
+            }
+            layers.clear(); layers.addAll(state.layers);
+            syncLegacyHeatmap();
+        }
+        refresh();
+    }
+
+    /** Release references and cached values from the previous IGV session. */
+    public void clearSessionState() {
+        clearHiddenRingTracks();
+        clearHiCRetryHooks();
+        ringTracks.clear();
+        trackLinks.clear();
+        trackKeys.clear();
+        ringConfig.clear();
+        geneFeatures.clear();
+        lastChrs = null;
+        CircularProject empty = new CircularProject();
+        empty.settings = new CircularSettings();
+        apply(empty);
+        refreshSources();
+    }
+
+    public void refreshSources() {
+        resetPending();
+        readFailures.clear();
+        scaleSamples.clear();
+        clearHiCRetryHooks();
+        dataCache.clear(); featureCache.clear(); adaptiveCache.clear();
+        loadAttempts.clear(); lastAttemptMs.clear(); trackLoaded.clear();
+        refresh();
+    }
+
+    /**
+     * Defer the Hi-C ring draw: draw a neutral placeholder over the band, and repaint once the
+     * background frame finishes (or after a short delay when only a writer lock was busy).
+     */
+    private void deferHiCRing(Graphics2D g2, double cx, double cy, double bandInner, double bandOuter,
+                              List<ChrInfo> chrs, List<double[]> sec, HiCTrack hic,
+                              boolean waitForLocks) {
+        // Placeholder: same band footprint, flat light grey, so the rest of the ring keeps its
+        // layout while the matrix is busy. The real tile replaces it on the follow-up repaint.
+        Color old = g2.getColor();
+        try {
+            g2.setColor(new Color(232, 232, 232));
+            for (int i = 0; i < chrs.size() && i < sec.size(); i++) {
+                double[] s = sec.get(i);
+                double f0 = s[0], f1 = s[0] + s[2];
+                if (s[2] <= 0 || !(f1 > f0)) continue;
+                if (chrs.get(i).viewEnd <= chrs.get(i).viewStart) continue;
+                g2.fill(annularPath(cx, cy, bandInner, bandOuter, f0, f1));
+            }
+        } finally {
+            g2.setColor(old);
+        }
+        if (waitForLocks) {
+            armLockRetry();
+        } else {
+            armFrameRetry(hic);
+        }
+    }
+
+    /** Repaint when the track's background frame completes (listener removed after it fires). */
+    private void armFrameRetry(HiCTrack hic) {
+        if (hic == null || hicRetryHooks.containsKey(hic)) return;
+        final Runnable[] ref = new Runnable[1];
+        ref[0] = () -> {
+            if (hicRetryHooks.remove(hic, ref[0])) {
+                hic.removeFrameListener(ref[0]);
+                ringKey = null;
+                repaint();
+            }
+        };
+        if (hicRetryHooks.putIfAbsent(hic, ref[0]) != null) return;
+        hic.addFrameListener(ref[0]);
+        // Safety: if the background frame finished between the busy check and registering the
+        // listener, the notification was already delivered - retry once ourselves.
+        if (!hic.isRenderingInBackground()) {
+            SwingUtilities.invokeLater(ref[0]);
+        }
+    }
+
+    /** One-shot repaint when a writer lock (a FigureMath read) was briefly busy. */
+    private void armLockRetry() {
+        if (hiCLockRetryTimer != null && hiCLockRetryTimer.isRunning()) return;
+        hiCLockRetryTimer = new javax.swing.Timer(200, e -> {
+            hiCLockRetryTimer = null;
+            ringKey = null;
+            repaint();
+        });
+        hiCLockRetryTimer.setRepeats(false);
+        hiCLockRetryTimer.start();
+    }
+
+    private void clearHiCRetryHooks() {
+        for (Map.Entry<HiCTrack, Runnable> e : new ArrayList<>(hicRetryHooks.entrySet())) {
+            e.getKey().removeFrameListener(e.getValue());
+        }
+        hicRetryHooks.clear();
+    }
+
+    int pendingCount() { return dataPending.size() + adaptivePending.size() + pendingLoads.size(); }
+
+    /**
+     * Freeze the load state for an export flow and return the load epoch of the snapshot.
+     * <p>
+     * While frozen no new load task may be submitted ({@link #ensureFeaturesLoaded},
+     * {@link #ensureDataLoaded}, adaptive {@link #binsFor} resampling and {@link #exportWarnings}
+     * all respect the freeze), so the readiness check in the dialog, the warnings the user
+     * accepts and the checks around {@code renderTo} all see the same snapshot instead of
+     * racing a cooldown expiry or a fresh pending load. Calls nest; each must be paired with
+     * {@link #unfreezeExport()}.
+     */
+    long freezeExport() {
+        if (exportFreezeDepth.getAndIncrement() == 0) {
+            exportSnapshotEpoch = loadEpoch;
+        }
+        return exportSnapshotEpoch;
+    }
+
+    void unfreezeExport() {
+        exportFreezeDepth.updateAndGet(depth -> Math.max(0, depth - 1));
+    }
+
+    boolean isExportFrozen() {
+        return exportFreezeDepth.get() > 0;
+    }
+
+    List<ChrInfo> exportSectors(Genome genome) {
+        if (FrameManager.isGeneListMode()) return buildGenes(genome, zoom, rangeZoom, settings, new HashMap<>());
+        String chr = FrameManager.getDefaultFrame().getChrName();
+        if (chr == null || chr.isEmpty()) chr = genome.getHomeChromosome();
+        if (Globals.CHR_ALL.equals(chr)) return buildAll(genome, zoom, rangeZoom, settings);
+        ChrInfo one = buildOne(genome, chr, singleZoom, settings);
+        return one == null ? List.of() : List.of(one);
+    }
+
+    String exportWarnings() {
+        Genome genome = GenomeManager.getInstance().getCurrentGenome();
+        if (genome == null) return "No genome loaded.";
+        resetGenomeCaches(genome);
+        // Recompute before every export. lastChrs belongs to the last screen repaint, which
+        // may predate an asynchronous frame change or restoration of a project.
+        List<ChrInfo> sectors = exportSectors(genome);
+        if (sectors.isEmpty()) return "No visible chromosome or gene regions.";
+        // Once an export snapshot is frozen no new load task may be submitted: repeated checks
+        // must see the same state (and the same warning text) the user confirmed.
+        if (!isExportFrozen()) {
+            ensureFeaturesLoaded(genome);
+            ensureDataLoaded(genome);
+        }
+        StringBuilder warnings = new StringBuilder();
+        Set<String> missing = new java.util.LinkedHashSet<>();
+        Set<String> failed = new java.util.LinkedHashSet<>();
+        retainCurrentWindows(sectors);
+        for (Track t : ringTracks) {
+            if (t instanceof HiCTrack hic) {
+                if (hic.getData() == null || hic.getData().hasReadErrors())
+                    warnings.append("Hi-C read error: ").append(t.getName()).append("\n");
+                continue;
+            }
+            for (ChrInfo sector : sectors) {
+                String key = trackKey(t) + "|" + sector.chrKey();
+                if (t instanceof DataTrack && sector.viewSpan() < sector.length * 0.999)
+                    key = windowKey(t, sector);
+                if (readFailures.contains(key)) failed.add(t.getName() + " / " + sector.name);
+                if (t instanceof DataTrack) {
+                    if (binsFor(t, sector) == null && pendingCount() == 0)
+                        missing.add(t.getName() + " / " + sector.name);
+                } else if (t instanceof FeatureTrack && !featureCache.containsKey(key) && !pendingLoads.contains(key)) {
+                    missing.add(t.getName() + " / " + sector.name);
+                }
+            }
+        }
+        if (!missing.isEmpty()) warnings.append(missing.size()).append(" unresolved regions: ")
+                .append(String.join(", ", missing.stream().limit(5).toList())).append("\n");
+        if (pendingCount() > 0) warnings.append("Loading ").append(pendingCount()).append(" regions.\n");
+        if (!failed.isEmpty()) warnings.append(failed.size()).append(" regions failed to load: ")
+                .append(String.join(", ", failed.stream().limit(5).toList())).append("\n");
+        if (settings.showLinks && getRingLinkCount() > settings.linkRecordLimit)
+            warnings.append("Link limit ").append(settings.linkRecordLimit).append(" of ")
+                    .append(getRingLinkCount()).append(" records before viewport filtering.\n");
+        return warnings.toString();
     }
 
     /** Current settings (for the settings dialog / callers). */
     public CircularSettings getSettings() { return settings; }
 
-    /** Clear all per-chromosome zoom factors. */
+    /** A successful single-locus search replaces only the target chromosome's ring window. */
+    public void showLocus(String chr, double start, double end) {
+        Genome genome = GenomeManager.getInstance().getCurrentGenome();
+        if (genome == null || chr == null || Globals.CHR_ALL.equals(chr)) return;
+        var chromosome = genome.getChromosome(chr);
+        if (chromosome == null || !Double.isFinite(start) || !Double.isFinite(end)) return;
+        double from = Math.max(0, Math.floor(start + 1e-6));
+        double to = Math.min(chromosome.getLength(), Math.ceil(end - 1e-6));
+        if (to <= from) return;
+        resetGenomeCaches(genome);
+        if (from == 0 && to == chromosome.getLength()) singleZoom.remove(chr);
+        else singleZoom.put(chr, new double[]{from, to});
+        invalidateRing();
+    }
+
     /** Clear all per-chromosome zoom factors and visible windows. */
     public void resetZoom() {
         zoom.clear();
         rangeZoom.clear();
+        singleZoom.clear();
         invalidateHiCTiles();
         ringKey = null;
         repaint();
@@ -1416,15 +1755,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             return;
         }
 
-        int gid = System.identityHashCode(genome);
-        if (gid != lastGenomeId) {
-            zoom.clear(); rangeZoom.clear(); featureCache.clear(); geneFeatures.clear(); pendingLoads.clear();
-            loadAttempts.clear(); lastAttemptMs.clear(); trackLoaded.clear();
-            dataCache.clear(); dataPending.clear();
-            adaptiveCache.clear(); adaptivePending.clear();
-            invalidateHiCTiles();
-            lastGenomeId = gid; ringKey = null;
-        }
+        resetGenomeCaches(genome);
 
         String chr = FrameManager.getDefaultFrame().getChrName();
         if (chr == null || chr.isEmpty()) chr = genome.getHomeChromosome();
@@ -1449,9 +1780,10 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             GeneList gl = IGV.getInstance().getSession().getCurrentGeneList();
             if (gl != null && gl.getLoci() != null) geneSig = "|G" + gl.getLoci().hashCode();
         }
-        String key = gid + "|" + chr + "|" + bw + "x" + bh + geneSig;
+        String key = lastGenomeId + "|" + chr + "|" + bw + "x" + bh + geneSig;
         if (!key.equals(ringKey) || ringImage == null) {
             hicLimitsByTrack.clear();   // only legends for tracks drawn in THIS rebuild
+            hicSectorLimits.clear();    // per-sector ramps for independent-sector legends
             resetLabelSlots();       // recomputed by the band layout below
             updateOutsideLabelReserve(); // may shrink the ideogram for outside labels, before any radius
             ringImage = new BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB);
@@ -1470,21 +1802,24 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                     drawMessage(ig, w, h, "Gene list empty or no genes recognised");
                 } else {
                     lastChrs = geneChrs;
+                    retainCurrentWindows(lastChrs);
                     drawAll(ig, w, h, geneChrs, settings);
                     drawTrackRings(ig, w, h, geneChrs, settings);
                 }
             } else if (Globals.CHR_ALL.equals(chr)) {
                 List<ChrInfo> chrs = buildAll(genome, zoom, rangeZoom, settings);
                 lastChrs = chrs;
+                retainCurrentWindows(lastChrs);
                 drawAll(ig, w, h, chrs, settings);
                 drawTrackRings(ig, w, h, chrs, settings);
                 // Links are an independent z-layer drawn last, like Circos, so they sit on top.
                 drawLinks(ig, w, h, chrs, allLinks(), settings, linkAnchorRadius(w, h, settings));
             } else {
-                ChrInfo one = buildOne(genome, chr, rangeZoom, settings);
+                ChrInfo one = buildOne(genome, chr, singleZoom, settings);
                 if (one == null) drawMessage(ig, w, h, "Chromosome not found: " + chr);
                 else {
                     lastChrs = Collections.singletonList(one);
+                    retainCurrentWindows(lastChrs);
                     drawSingle(ig, w, h, one, settings);
                     drawTrackRingsSingle(ig, w, h, one, settings);
                     drawLinks(ig, w, h, Collections.singletonList(one), allLinks(), settings,
@@ -1514,6 +1849,13 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         // The heatmap legend is independent of any Hi-C track being loaded.
         drawHeatmapLegend(g2, w, h, settings, visibleHics);
         drawLabelLayers(g2, w, h, settings);
+        if (!settings.centerTitle.isBlank()) {
+            Graphics2D title = (Graphics2D)g2.create();
+            title.setFont(new Font(Font.SANS_SERIF, Font.BOLD, Math.max(12, Math.min(w,h)/48)));
+            title.setColor(Color.DARK_GRAY);
+            title.drawString(settings.centerTitle, (w - title.getFontMetrics().stringWidth(settings.centerTitle))/2, h/2);
+            title.dispose();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1543,14 +1885,18 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         String chr = FrameManager.getDefaultFrame().getChrName();
         if (chr == null || chr.isEmpty()) chr = genome.getHomeChromosome();
 
-        // Load whatever is still missing so a first-time export is not blank. These are
-        // idempotent (guarded by pendingLoads / trackLoaded) and asynchronous, so an export
-        // started right after opening the panel renders the already-available data.
+        // Export must be complete: unlike the on-screen paint it waits for the matrix locks
+        // instead of deferring a ring tile behind an in-flight background linear render.
+        boolean previousWait = waitForHiCRender;
+        waitForHiCRender = true;
+        try {
+        resetGenomeCaches(genome);
         ensureFeaturesLoaded(genome);
         ensureDataLoaded(genome);
 
         // Legends are collected during drawing; start clean so only the tracks drawn now report.
         hicLimitsByTrack.clear();
+        hicSectorLimits.clear();
         resetLabelSlots();   // recomputed by the band layout below when labels sit inside
         updateOutsideLabelReserve();   // may shrink the ideogram for outside labels, before any radius
 
@@ -1563,22 +1909,25 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 return;
             }
             lastChrs = geneChrs;
+            retainCurrentWindows(lastChrs);
             drawAll(g2, w, h, geneChrs, settings);
             drawTrackRings(g2, w, h, geneChrs, settings);
             drawLinks(g2, w, h, geneChrs, allLinks(), settings, linkAnchorRadius(w, h, settings));
         } else if (Globals.CHR_ALL.equals(chr)) {
             List<ChrInfo> chrs = buildAll(genome, zoom, rangeZoom, settings);
             lastChrs = chrs;
+            retainCurrentWindows(lastChrs);
             drawAll(g2, w, h, chrs, settings);
             drawTrackRings(g2, w, h, chrs, settings);
             drawLinks(g2, w, h, chrs, allLinks(), settings, linkAnchorRadius(w, h, settings));
         } else {
-            ChrInfo one = buildOne(genome, chr, rangeZoom, settings);
+            ChrInfo one = buildOne(genome, chr, singleZoom, settings);
             if (one == null) {
                 drawMessage(g2, w, h, "Chromosome not found: " + chr);
                 return;
             }
             lastChrs = Collections.singletonList(one);
+            retainCurrentWindows(lastChrs);
             drawSingle(g2, w, h, one, settings);
             drawTrackRingsSingle(g2, w, h, one, settings);
             drawLinks(g2, w, h, Collections.singletonList(one), allLinks(), settings,
@@ -1591,6 +1940,16 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         drawHeatmapLegend(g2, w, h, settings, visibleHics);
         layoutLabels(w, h, lastChrs, settings);
         drawLabelLayers(g2, w, h, settings);
+        if (!settings.centerTitle.isBlank()) {
+            Graphics2D title = (Graphics2D)g2.create();
+            title.setFont(new Font(Font.SANS_SERIF, Font.BOLD, Math.max(12, Math.min(w,h)/48)));
+            title.setColor(Color.DARK_GRAY);
+            title.drawString(settings.centerTitle, (w - title.getFontMetrics().stringWidth(settings.centerTitle))/2, h/2);
+            title.dispose();
+        }
+        } finally {
+            waitForHiCRender = previousWait;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1635,7 +1994,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 List<double[]> sec = computeSectors(gchrs, settings.gapDeg);
                 double f0 = sec.get(idx)[0], f1 = sec.get(idx)[1];
                 double t = f1 > f0 ? (frac - f0) / (f1 - f0) : 0.5;
-                zoomRange(gchrs.get(idx), Math.max(0, Math.min(1, t)), zoomIn);
+                zoomRange(rangeZoom, gchrs.get(idx), Math.max(0, Math.min(1, t)), zoomIn);
             }
             ringKey = null;
             repaint();
@@ -1659,19 +2018,19 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 List<double[]> sec = computeSectors(chrs, settings.gapDeg);
                 double f0 = sec.get(idx)[0], f1 = sec.get(idx)[1];
                 double t = f1 > f0 ? (frac - f0) / (f1 - f0) : 0.5;
-                zoomRange(chrs.get(idx), Math.max(0, Math.min(1, t)), zoomIn);
+                zoomRange(rangeZoom, chrs.get(idx), Math.max(0, Math.min(1, t)), zoomIn);
             }
         } else if (frameChr != null && !frameChr.isEmpty()) {
             // Single-chromosome mode: the chromosome already fills the ring, so the wheel zooms
             // the visible bp window and that interval is drawn as the full ring.
-            ChrInfo one = buildOne(genome, frameChr, rangeZoom, settings);
+            ChrInfo one = buildOne(genome, frameChr, singleZoom, settings);
             if (one == null) return;
             double[] sec = sectorsFor(Collections.singletonList(one), settings).get(0);
             double f0 = sec[0], f1 = sec[1];
             double ff = frac;
             if (ff < f0) ff += 1.0;
             double t = f1 > f0 ? (ff - f0) / (f1 - f0) : 0.5;
-            zoomRange(one, Math.max(0, Math.min(1, t)), zoomIn);
+            zoomRange(singleZoom, one, Math.max(0, Math.min(1, t)), zoomIn);
         } else {
             return;
         }
@@ -1688,18 +2047,18 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     }
 
     /** Narrow / widen the visible bp window of one chromosome, anchored at fraction t (0..1). */
-    private void zoomRange(ChrInfo ci, double t, boolean zoomIn) {
+    private void zoomRange(Map<String, double[]> windows, ChrInfo ci, double t, boolean zoomIn) {
         double span = ci.viewEnd - ci.viewStart;
         double anchor = ci.viewStart + t * span;
         double newSpan = Math.max(MIN_RANGE_BP, Math.min(ci.length, span * (zoomIn ? 1 / 1.6 : 1.6)));
         if (newSpan >= ci.length) {          // fully widened -> back to the whole chromosome
-            rangeZoom.remove(ci.name);
+            windows.remove(ci.name);
             return;
         }
         double newStart = anchor - t * newSpan;
         if (newStart < 0) newStart = 0;
         if (newStart + newSpan > ci.length) newStart = ci.length - newSpan;
-        rangeZoom.put(ci.name, new double[]{newStart, newStart + newSpan});
+        windows.put(ci.name, new double[]{newStart, newStart + newSpan});
     }
 
     private String chromosomeAt(int x, int y, List<ChrInfo> chrs) {
@@ -1852,6 +2211,13 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             }
             list.add(new ChrInfo(name, len, len * z, cyto, color, vs, ve));
         }
+        if (s != null && !s.chromosomeOrder.isBlank()) {
+            List<String> order = java.util.Arrays.asList(s.chromosomeOrder.trim().split("[,\\s]+"));
+            list.sort(java.util.Comparator.comparingInt(x -> {
+                int i = order.indexOf(x.name);
+                return i < 0 ? Integer.MAX_VALUE : i;
+            }));
+        }
         return list;
     }
 
@@ -1948,8 +2314,28 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         return list;
     }
 
-    /** Resolve a gene-list entry to a feature: by name via FeatureDB, else as a chr:start-end locus. */
-    private static NamedFeature resolveLocus(Genome genome, String locus) {
+    /** Drop all caches before painting or exporting a different genome. */
+    private void resetGenomeCaches(Genome genome) {
+        int gid = System.identityHashCode(genome);
+        if (gid == lastGenomeId) return;
+        resetPending();
+        readFailures.clear();
+        scaleSamples.clear();
+        zoom.clear(); rangeZoom.clear(); singleZoom.clear(); featureCache.clear(); geneFeatures.clear(); pendingLoads.clear();
+        loadAttempts.clear(); lastAttemptMs.clear(); trackLoaded.clear();
+        dataCache.clear(); dataPending.clear();
+        adaptiveCache.clear(); adaptivePending.clear();
+        invalidateHiCTiles();
+        lastGenomeId = gid; ringKey = null;
+    }
+
+    static NamedFeature resolveLocus(Genome genome, String locus) {
+        var index = org.broad.igv.feature.GeneSearchSources.getSelected();
+        if (index != null && index.isReady()) {
+            var matches = index.exact(locus);
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) return null;
+        }
         NamedFeature nf = FeatureDB.getFeature(locus.toUpperCase());
         if (nf != null) return nf;
         int colon = locus.indexOf(':');
@@ -1959,8 +2345,9 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             int dash = locus.indexOf('-', colon);
             try {
                 long st = Long.parseLong(locus.substring(colon + 1, dash > 0 ? dash : locus.length()).replace(",", ""));
-                long en = dash > 0 ? Long.parseLong(locus.substring(dash + 1).replace(",", "")) : st + 1;
-                return new BasicFeature(chr, (int) st, (int) en);
+                long en = dash > 0 ? Long.parseLong(locus.substring(dash + 1).replace(",", "")) : st;
+                if (st < 1 || en < st || en > genome.getChromosome(chr).getLength()) return null;
+                return new BasicFeature(chr, (int) (st - 1), (int) en);
             } catch (NumberFormatException ignored) {
                 return null;
             }
@@ -2330,8 +2717,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
      */
     @Deprecated
     public void removeRingTrack(String name) {
-        hiddenRingTracks.add(name);
-        ringTracks.removeIf(t -> name.equals(t.getName()));
+        for (Track t : new ArrayList<>(ringTracks)) if (name.equals(t.getName())) hideRingTrack(t);
         invalidateRing();
     }
 
@@ -2350,8 +2736,14 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     public void hideRingTrack(Track t) {
         if (t == null) return;
         hiddenTrackObjects.add(t);
-        if (t.getName() != null) hiddenRingTracks.add(t.getName());
+
         ringTracks.remove(t);
+        invalidateRing();
+    }
+
+    public void showRingTrack(Track t) {
+        hiddenTrackObjects.remove(t);
+        if (t.getName()!=null) hiddenRingTracks.remove(t.getName());
         invalidateRing();
     }
 
@@ -2375,17 +2767,26 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         if (t == null) return;
         ringTracks.remove(t);
         hiddenTrackObjects.remove(t);
-        final String name = t.getName();
+        resetPending();
+        if (t instanceof HiCTrack hic) {
+            Runnable hook = hicRetryHooks.remove(hic);
+            if (hook != null) hic.removeFrameListener(hook);
+        }
+        final String name = trackKey(t);
         if (name != null) {
+            trackKeys.remove(t);
             hiddenRingTracks.remove(name);
             ringConfig.remove(name);
             final String p = name + "|";
+            readFailures.removeIf(k -> k.startsWith(p));
+            scaleSamples.keySet().removeIf(k -> k.track().equals(name));
             featureCache.keySet().removeIf(k -> k.startsWith(p));
             dataCache.keySet().removeIf(k -> k.startsWith(p));
             adaptiveCache.keySet().removeIf(k -> k.startsWith(p));
             hicTileCache.keySet().removeIf(k -> k.startsWith(p));
             hicTileLimits.keySet().removeIf(k -> k.startsWith(p));
             hicLimitsByTrack.remove(name);
+            hicSectorLimits.remove(name);
             trackLoaded.remove(name);
             loadAttempts.keySet().removeIf(k -> k.startsWith(p));
             lastAttemptMs.keySet().removeIf(k -> k.startsWith(p));
@@ -2400,17 +2801,28 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     }
 
     /**
-     * Radius of the free space left after stacking every ring band, so links can be drawn inside
-     * the data tracks instead of on top of them. Returns &lt;= 0 to mean "no ring tracks, fall
-     * back to the ideogram inner radius".
+     * Innermost radius left after stacking the inside bands (heatmap, points/lines/hist/rect
+     * layers, labels and ordinary ring tracks) in drawTrackRings / drawTrackRingsSingle.
+     * -1 when nothing was drawn inside the ideogram.  Link anchors read this so a links layer
+     * starts below the innermost data band even when there are no ordinary tracks but a
+     * circular-only heatmap (or other band layer) is active.
+     */
+    private double insideBandCursor = -1;
+
+    /**
+     * Radius of the free space left after stacking every inside layer/ring band, so links can be
+     * drawn inside the data layers instead of on top of them. Returns &lt;= 0 to mean "no data
+     * layer was drawn, fall back to the ideogram inner radius".
      */
     private double linkAnchorRadius(int w, int h, CircularSettings s) {
-        if (!s.linkEndsInsideTracks || ringTracks.isEmpty()) return -1;
+        if (!s.linkEndsInsideTracks) return -1;
+        if (insideBandCursor > 24) return insideBandCursor;
+        if (ringTracks.isEmpty()) return -1;
         double R = Math.min(w, h) / 2.0 - MARGIN;
         if (R <= 20) return -1;
         double cursor = bandStartRadius(R, ideogramOuterRadius(w, h, s), s);   // honour the shrunk ring
         for (Track t : ringTracks) {
-            TrackRingConfig cfg = getRingConfig(t.getName());
+            TrackRingConfig cfg = getRingConfig(trackKey(t));
             double bandInner = cursor - ringHeightPx(t, cfg);
             if (bandInner < 24) break;
             cursor = bandInner - 5;
@@ -2419,6 +2831,8 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     }
 
     /** Per-track ring band config (created with defaults on first use). */
+    public TrackRingConfig getRingConfig(Track t) { return getRingConfig(trackKey(t)); }
+
     public TrackRingConfig getRingConfig(String trackName) {
         return ringConfig.computeIfAbsent(trackName, k -> new TrackRingConfig());
     }
@@ -2435,14 +2849,24 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
      *  parameter change is picked up on the next paint, without re-sampling the matrix on
      *  every repaint (paintComponent runs on the EDT). */
     private void invalidateHiCTiles() {
-        hicTileCache.clear();
+        hicTileCache.clear(); tileBytes = 0;
         hicTileLimits.clear();
         hicLimitsByTrack.clear();
+        hicSectorLimits.clear();
     }
+
+    private void resetPending() {
+        loadEpoch++;
+        pendingLoads.clear();
+        dataPending.clear();
+        adaptivePending.clear();
+    }
+
+    private void dataArrived() { ringKey = null; repaint(); }
 
     /** Load features for all ring feature-tracks / chromosomes in the background (cached). */
     private void ensureFeaturesLoaded(Genome genome) {
-        if (genome == null || ringTracks.isEmpty()) return;
+        if (genome == null || ringTracks.isEmpty() || isExportFrozen()) return;
         long now = System.currentTimeMillis();
         for (Track t : ringTracks) {
             if (!(t instanceof FeatureTrack)) continue;
@@ -2452,11 +2876,11 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             // the early tasks returned 0, and only the last chromosome (chrX for dm3) got data.
             final List<String> todo = new ArrayList<>();
             final List<Integer> lens = new ArrayList<>();
-            for (String chr : genome.getLongChromosomeNames()) {
+            for (String chr : signalChromosomes(genome)) {
                 org.broad.igv.feature.Chromosome c = genome.getChromosome(chr);
                 if (c == null) continue;
                 if (!settings.shownChromosomes.isEmpty() && !settings.shownChromosomes.contains(chr)) continue;
-                String key = ft.getName() + "|" + chr;
+                String key = trackKey(ft) + "|" + chr;
                 if (featureCache.containsKey(key) || pendingLoads.contains(key)) continue;
                 Long last = lastAttemptMs.get(key);
                 if (last != null && now - last < 1200) continue;      // cooldown between retries
@@ -2464,8 +2888,10 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 lens.add(c.getLength());
             }
             if (todo.isEmpty()) continue;
+            final long epoch = loadEpoch;
+            final String sourceKey = trackKey(ft);
             for (String chr : todo) {
-                String key = ft.getName() + "|" + chr;
+                String key = trackKey(ft) + "|" + chr;
                 lastAttemptMs.put(key, now);
                 pendingLoads.add(key);
                 loadAttempts.merge(key, 1, Integer::sum);
@@ -2473,88 +2899,43 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             // Background thread (not EDT): the first getFeatures on a remote refGene source may
             // block while it downloads/parses the whole file — must not freeze the UI.
             try {
-                featureLoader.submit(() -> {
-                    boolean any = false;
+                readerFor(ft).submit(() -> {
                     for (int i = 0; i < todo.size(); i++) {
+                        if (epoch != loadEpoch) return;
                         String chr = todo.get(i);
-                        String key = ft.getName() + "|" + chr;
+                        String key = sourceKey + "|" + chr;
                         try {
-                            // A genome with a chrom-alias table stores features under the
-                            // canonical name (sacCer3: chrI -> NC_001133.9), so try every alias.
                             List<Feature> list = fetchAnyName(ft, genome, chr, lens.get(i));
-                            if (!list.isEmpty()) {
-                                featureCache.put(key, list);
-                                loadAttempts.remove(key);
-                                trackLoaded.put(ft.getName(), Boolean.TRUE);
-                                any = true;
-                                log.info("circular features " + key + " = " + list.size());
-                            } else if (any || Boolean.TRUE.equals(trackLoaded.get(ft.getName()))
-                                    || loadAttempts.getOrDefault(key, 0) >= 240) {
-                                // Only treat a 0 as "genuinely no features" once this SOURCE has
-                                // proved it is parsed (some chromosome returned data). While a
-                                // non-indexed .txt.gz is still parsing, every query returns 0 — so
-                                // caching that as empty is what used to freeze a species blank.
-                                featureCache.put(key, Collections.emptyList());
-                                log.info("circular features " + key + " = 0 (source parsed, empty)");
-                            }
-                        } catch (Throwable ex) {
-                            log.warn("circular features " + key + " failed: " + ex);
-                        } finally {
-                            pendingLoads.remove(key);   // never leave a chromosome blocked forever
+                            SwingUtilities.invokeLater(() -> {
+                                if (epoch != loadEpoch) return;
+                                pendingLoads.remove(key);
+                                readFailures.remove(key);
+                                if (!list.isEmpty()) trackLoaded.put(sourceKey, Boolean.TRUE);
+                                // An empty source may still be parsing. Only commit an empty list
+                                // after a successful chromosome or the retry limit.
+                                if (Boolean.TRUE.equals(trackLoaded.get(sourceKey))
+                                        || loadAttempts.getOrDefault(key, 0) >= 240) {
+                                    featureCache.put(key, list);
+                                    loadAttempts.remove(key);
+                                    dataArrived();
+                                }
+                            });
+                        } catch (RuntimeException ex) {
+                            log.warn("Circular features failed for " + chr, ex);
+                            SwingUtilities.invokeLater(() -> {
+                                if (epoch != loadEpoch) return;
+                                pendingLoads.remove(key);
+                                readFailures.add(key);
+                                dataArrived();
+                            });
                         }
                     }
-                    if (any) SwingUtilities.invokeLater(this::invalidateRing);
                 });
             } catch (Throwable rejected) {
                 // Executor rejected (shutting down): release the pending marks so a later call retries.
-                for (String chr : todo) pendingLoads.remove(ft.getName() + "|" + chr);
-                log.warn("circular features: couldn't queue load for " + ft.getName(), rejected);
+                for (String chr : todo) pendingLoads.remove(trackKey(ft) + "|" + chr);
+                log.warn("circular features: couldn't queue load for " + trackKey(ft), rejected);
             }
-        }
-    }
-
-    /**
-     * Fill any missing chromosome caches in ONE synchronous pass, for LOCAL sources only, so the
-     * ring is drawn complete on the first paint instead of waiting for the async retry cycle.
-     * Remote sources are left to {@link #ensureFeaturesLoaded} (they may block for a long time).
-     */
-    private void ensureFeaturesLoadedBlocking(Genome genome) {
-        if (genome == null || ringTracks.isEmpty()) return;
-        boolean changed = false;
-        int total = 0;
-        for (Track t : ringTracks) {
-            if (!(t instanceof FeatureTrack)) continue;
-            FeatureTrack ft = (FeatureTrack) t;
-            org.broad.igv.util.ResourceLocator loc = ft.getResourceLocator();
-            String path = loc == null ? null : loc.getPath();
-            // The offline pack is applied at the STREAM level (ParsingUtils / HttpUtils), so the
-            // locator of a genome-annotation track still carries the original https URL and
-            // isLocal() is false even though the bytes come from disk. Ask the pack directly:
-            // if the URL is bundled we can read it locally, so fill the cache synchronously;
-            // a genuinely remote track stays on the async path.
-            boolean readLocally = (path == null)
-                    || loc.isLocal()
-                    || org.broad.igv.local.LocalResourcePack.lookup(path) != null;
-            if (!readLocally) continue;
-            for (String chr : genome.getLongChromosomeNames()) {
-                org.broad.igv.feature.Chromosome c = genome.getChromosome(chr);
-                if (c == null) continue;
-                if (!settings.shownChromosomes.isEmpty() && !settings.shownChromosomes.contains(chr)) continue;
-                String key = ft.getName() + "|" + chr;
-                if (featureCache.containsKey(key)) continue;
-                // Same alias handling as the async path (canonical names, e.g. RefSeq accessions).
-                List<Feature> list = fetchAnyName(ft, genome, chr, c.getLength());
-                if (!list.isEmpty()) {
-                    featureCache.put(key, list);
-                    trackLoaded.put(ft.getName(), Boolean.TRUE);
-                    changed = true;
-                    total += list.size();
-                }
-            }
-        }
-        if (changed) {
-            ringKey = null;   // force a rebuild so the new features are drawn
-            log.info("circular features (sync fill): " + total + " feature(s) cached");
         }
     }
 
@@ -2578,37 +2959,30 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
 
     /** First non-empty result over all candidate chromosome names for one ring chromosome. */
     private static List<Feature> fetchAnyName(FeatureTrack ft, Genome genome, String chr, int len) {
+        RuntimeException failure = null;
         for (String q : queryChrNames(genome, chr)) {
-            List<Feature> l = tryFetch(ft, q, len);
-            if (!l.isEmpty()) return l;
+            try {
+                List<Feature> found = ft.getFeatures(q, 0, len);
+                if (found != null && !found.isEmpty()) return found;
+            } catch (RuntimeException ex) {
+                if (failure == null) failure = ex;
+            }
         }
+        if (failure != null) throw failure;
         return Collections.emptyList();
     }
 
-    private static List<Feature> tryFetch(FeatureTrack ft, String chr, int len) {
-        try {
-            List<Feature> l = ft.getFeatures(chr, 0, len);
-            return l != null ? l : Collections.emptyList();
-        } catch (Throwable ex) {
-            // Was silent: a real parse/IO error looked exactly like "no features yet", which made
-            // a broken species impossible to diagnose.
-            log.warn("circular features: getFeatures(\"" + chr + "\") threw " + ex);
-            return Collections.emptyList();
-        }
-    }
-
     private void drawTrackRings(Graphics2D g2, int w, int h, List<ChrInfo> chrs, CircularSettings s) {
+        insideBandCursor = -1;
         if ((ringTracks.isEmpty() && heatmap == null && !hasVisibleLabels()
                 && visiblePointLineLayers().isEmpty())
                 || chrs == null || chrs.isEmpty()) return;
-        // Draw complete on the first paint: fill missing chromosome caches synchronously for LOCAL
-        // tracks (a bundled refGene is already parsed, so this is fast). Remote tracks stay async.
-        ensureFeaturesLoadedBlocking(GenomeManager.getInstance().getCurrentGenome());
         int cx = w / 2, cy = h / 2;
         double R = Math.min(w, h) / 2.0 - MARGIN;
         if (R <= 20) return;
         double rOut = ideogramOuterRadius(w, h, s);
         double cursor = bandStartRadius(R, rOut, s);   // leaves room for inside tick labels
+        double cursorStart = cursor;
         List<double[]> sec = computeSectors(chrs, s.gapDeg);
         float[] globalShared = s.ySharedAcrossTracks ? computeSharedYRange(chrs) : null;
         java.util.Map<String, float[]> groups = computeGroupRanges(chrs);
@@ -2631,7 +3005,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 cursor = drawBandLayer(g2, cx, cy, w, h, R, rOut, cursor, chrs, sec, s,
                         bandLayers.get(bi++), outIdx);
             }
-            TrackRingConfig cfg = getRingConfig(t.getName());
+            TrackRingConfig cfg = getRingConfig(trackKey(t));
             double bandOuter = cursor;
             double bandInner = bandOuter - ringHeightPx(t, cfg);
             if (bandInner < 24) break;
@@ -2645,6 +3019,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             cursor = drawBandLayer(g2, cx, cy, w, h, R, rOut, cursor, chrs, sec, s,
                     bandLayers.get(bi++), outIdx);
         }
+        insideBandCursor = cursor < cursorStart ? cursor : -1;
     }
 
     /** Draw one INSIDE band layer (heatmap ring or labels slot) at the current cursor. */
@@ -2810,6 +3185,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     }
 
     private void drawTrackRingsSingle(Graphics2D g2, int w, int h, ChrInfo chr, CircularSettings s) {
+        insideBandCursor = -1;
         if (ringTracks.isEmpty() && heatmap == null && !hasVisibleLabels()
                 && visiblePointLineLayers().isEmpty()) return;
         int cx = w / 2, cy = h / 2;
@@ -2817,6 +3193,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         if (R <= 20) return;
         double rOut = ideogramOuterRadius(w, h, s);
         double cursor = bandStartRadius(R, rOut, s);   // leaves room for inside tick labels
+        double cursorStart = cursor;
         List<ChrInfo> chrs = Collections.singletonList(chr);
         List<double[]> sec = sectorsFor(chrs, s);
         float[] globalShared = s.ySharedAcrossTracks ? computeSharedYRange(chrs) : null;
@@ -2837,7 +3214,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 cursor = drawBandLayer(g2, cx, cy, w, h, R, rOut, cursor, chrs, sec, s,
                         bandLayers.get(bi++), outIdx);
             }
-            TrackRingConfig cfg = getRingConfig(t.getName());
+            TrackRingConfig cfg = getRingConfig(trackKey(t));
             double bandOuter = cursor, bandInner = bandOuter - ringHeightPx(t, cfg);
             if (bandInner < 24) break;
             drawOneRing(g2, cx, cy, bandInner, bandOuter, chrs, sec, t, cfg,
@@ -2849,12 +3226,13 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             cursor = drawBandLayer(g2, cx, cy, w, h, R, rOut, cursor, chrs, sec, s,
                     bandLayers.get(bi++), outIdx);
         }
+        insideBandCursor = cursor < cursorStart ? cursor : -1;
     }
 
     /** Per-gene group ranges, computed only when some track has {@code yGroupPerGene} on. */
     private java.util.Map<String, java.util.Map<String, float[]>> needPerGeneGroups(List<ChrInfo> chrs) {
         for (Track t : ringTracks) {
-            TrackRingConfig c = getRingConfig(t.getName());
+            TrackRingConfig c = getRingConfig(trackKey(t));
             if (c.yGroup != null && c.yGroupPerGene) return computeGroupRangesPerGene(chrs);
         }
         return null;
@@ -2906,6 +3284,17 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         final HiCSource data = hic.getData();
         if (data == null) return;
 
+        // On-screen paints never wait for the linear track's background render: while it is in
+        // flight (or its writer lock is busy) the band shows a placeholder and the ring is
+        // rebuilt once the frame is ready. Image export (renderTo) waits instead, so exported
+        // figures always contain the real matrix.
+        final boolean wait = waitForHiCRender;
+        if (!wait && hic.isRenderingInBackground()) {
+            deferHiCRing(g2, cx, cy, bandInner, bandOuter, chrs, sec, hic, false);
+            return;
+        }
+        final ReentrantReadWriteLock dataLock = HiCTrack.dataLock(data);
+
         // Snapshot the linear track's settings. HiCSource is shared with the linear view, so
         // choosing the bin size here has exactly the same effect as it does there.
         final HiCTrack.Mode mode = hic.getMode();
@@ -2916,7 +3305,54 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         final boolean flipped = hic.isFlipped();
         final int forced = hic.getForcedResolution();
         final int[][] anchors = hic.getCustomAnchors();
-        final String trackName = String.valueOf(hic.getName());
+        final String trackName = trackKey(hic);
+        double[] sharedLimits = null;
+        if (!settings.independentHiC && chrs.size() > 1) {
+            for (int j = 0; j < Math.min(chrs.size(), sec.size()); j++) {
+                ChrInfo region = chrs.get(j);
+                if (region.viewEnd <= region.viewStart) continue;
+                int width = clampInt((int)Math.round(arcLength((bandInner + bandOuter) / 2,
+                        sec.get(j)[2]) * Math.max(1, g2.getTransform().getScaleX())), 32, 4000);
+                double span = region.viewEnd - region.viewStart;
+                ScaleSample sample = new ScaleSample(trackName, region.chrKey(), region.viewStart,
+                        region.viewEnd, width, forced, minV, maxV, transform);
+                double[] cached = scaleSamples.get(sample);
+                if (cached != null) {
+                    sharedLimits = HiCRenderer.unionLimits(sharedLimits, cached);
+                    continue;
+                }
+                // Select the bin size under the exclusive write lock, then downgrade to the shared
+                // read lock for the sampling. On-screen paint uses tryLock and defers rather than
+                // blocking the EDT behind a background render / FigureMath read.
+                boolean gotWrite;
+                if (wait) {
+                    dataLock.writeLock().lock();
+                    gotWrite = true;
+                } else {
+                    gotWrite = dataLock.writeLock().tryLock();
+                }
+                if (!gotWrite) {
+                    deferHiCRing(g2, cx, cy, bandInner, bandOuter, chrs, sec, hic, true);
+                    return;
+                }
+                try {
+                    if (forced > 0) data.setBinSize(forced);
+                    else data.autoSelectBinSize(span / width, width);
+                    dataLock.readLock().lock();   // downgrade: cannot block while we own write
+                } finally {
+                    dataLock.writeLock().unlock();
+                }
+                try {
+                    if (data.getChromBinRange(region.chrKey()) == null) continue;
+                    double[] l = HiCRenderer.colorLimits(data, region.chrKey(), region.viewStart,
+                            region.viewEnd, span, minV, maxV, transform);
+                    if (l != null && !data.hasReadErrors()) scaleSamples.put(sample, l);
+                    sharedLimits = HiCRenderer.unionLimits(sharedLimits, l);
+                } finally {
+                    dataLock.readLock().unlock();
+                }
+            }
+        }
 
         for (int i = 0; i < chrs.size() && i < sec.size(); i++) {
             ChrInfo c = chrs.get(i);
@@ -2941,29 +3377,48 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             // tile but an ordinary repaint (mouse-over, tooltip, ...) just reuses it. The vertical
             // flip is NOT part of the key: it is applied to the composite at draw time, so
             // toggling it must not force the matrix to be re-sampled from the .hic file.
-            String key = trackName + "|" + c.chrKey() + "|" + (long) c.viewStart + "_" + (long) c.viewEnd
+            String key = trackName + "|" + c.chrKey() + "|" + c.viewStart + "_" + c.viewEnd
                     + "|" + mode + "|" + transform + "|" + palette + "|" + minV + "|" + maxV
                     + "|" + depth + "|" + ratio + "|" + forced
-                    + "|" + (anchors == null ? 0 : anchors.length)
-                    + "|" + tileW + "x" + tileH + "|" + f0 + "_" + f1;
+                    + "|" + java.util.Arrays.deepToString(anchors) + "|" + java.util.Arrays.toString(sharedLimits)
+                    + "|" + tileW + "x" + tileH;
 
             BufferedImage tile = hicTileCache.get(key);
             if (tile == null) {
-                if (forced > 0) data.setBinSize(forced);
-                else data.autoSelectBinSize((c.viewEnd - c.viewStart) / tileW, tileW);
-
-                tile = new BufferedImage(tileW, tileH, BufferedImage.TYPE_INT_RGB);
                 double[] limits;
-                if (mode == HiCTrack.Mode.TRIANGLE) {
-                    limits = HiCRenderer.paintTriangle(tile, data, c.chrKey(), c.viewStart, c.viewEnd,
-                            depth, ratio, minV, maxV, transform, palette, anchors);
+                boolean gotWrite;
+                if (wait) {
+                    dataLock.writeLock().lock();
+                    gotWrite = true;
                 } else {
-                    limits = HiCRenderer.paintSquare(tile, data, c.chrKey(), c.viewStart, c.viewEnd,
-                            minV, maxV, transform, palette, anchors);
+                    gotWrite = dataLock.writeLock().tryLock();
+                }
+                if (!gotWrite) {
+                    deferHiCRing(g2, cx, cy, bandInner, bandOuter, chrs, sec, hic, true);
+                    return;
+                }
+                try {
+                    if (forced > 0) data.setBinSize(forced);
+                    else data.autoSelectBinSize((c.viewEnd - c.viewStart) / tileW, tileW);
+                    dataLock.readLock().lock();   // downgrade: cannot block while we own write
+                } finally {
+                    dataLock.writeLock().unlock();
+                }
+                try {
+                    tile = new BufferedImage(tileW, tileH, BufferedImage.TYPE_INT_RGB);
+                    if (mode == HiCTrack.Mode.TRIANGLE) {
+                        limits = HiCRenderer.paintTriangle(tile, data, c.chrKey(), c.viewStart, c.viewEnd,
+                                depth, ratio, minV, maxV, transform, palette, anchors, sharedLimits);
+                    } else {
+                        limits = HiCRenderer.paintSquare(tile, data, c.chrKey(), c.viewStart, c.viewEnd,
+                                minV, maxV, transform, palette, anchors, sharedLimits);
+                    }
+                } finally {
+                    dataLock.readLock().unlock();
                 }
                 // The vertical flip is applied at draw time, AFTER the TAD/domain overlay has been
                 // composited in the matrix's own coordinate space — see below.
-                hicTileCache.put(key, tile);
+                cacheTile(key, tile);
                 hicTileLimits.put(key, limits == null ? new double[]{0, 1, 1} : limits);
             }
 
@@ -2973,6 +3428,8 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 final double[] cur = limits;
                 hicLimitsByTrack.merge(trackName, cur, (a, b) -> new double[]{
                         Math.min(a[0], b[0]), Math.max(a[1], b[1]), b[2]});
+                // Per-sector copy for the independent-sector legend (one ramp per sector).
+                hicSectorLimits.computeIfAbsent(trackName, k -> new ConcurrentHashMap<>()).put(c.name, cur);
             }
 
             // Composite TAD/domain overlays onto a COPY of the cached matrix tile (the cache stays
@@ -3129,6 +3586,11 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         return new Rectangle(x, y, panelW, panelH);
     }
 
+    HiCTrack.LegendPosition ringLegend(HiCTrack track) {
+        var override=getRingConfig(track).legend;
+        return override==null ? track.getLegendPosition() : override;
+    }
+
     /** Draw one legend per visible Hi-C track, stacked, BESIDE the plot (never in a ring band). */
     void drawHiCLegends(Graphics2D g2, int w, int h, List<HiCTrack> visibleHics,
                         Map<String, double[]> limitsByTrack, CircularSettings s) {
@@ -3136,13 +3598,23 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         java.util.Map<HiCTrack.LegendPosition, Integer> perCorner =
                 new java.util.EnumMap<>(HiCTrack.LegendPosition.class);
         for (HiCTrack hic : visibleHics) {
-            HiCTrack.LegendPosition pos = hic.getLegendPosition();
+            HiCTrack.LegendPosition pos = ringLegend(hic);
             if (pos == HiCTrack.LegendPosition.NONE) continue;
             int idx = perCorner.merge(pos, 1, Integer::sum) - 1;
             Rectangle box = legendRect(w, h, pos, idx);
+            if (s.independentHiC && lastChrs != null && lastChrs.size() > 1) {
+                // Independent sector scales: each sector has its own value range, so one shared
+                // ramp would be wrong. Draw one real ramp + min/max per visible sector.
+                List<String> sectorNames = new ArrayList<>(lastChrs.size());
+                for (ChrInfo c : lastChrs) sectorNames.add(c.name);
+                drawIndependentHiCLegend(g2, box.x, box.y, box.width, box.height,
+                        hic.getName(), sectorNames, hicSectorLimits.get(trackKey(hic)),
+                        hic.getTransform(), hic.getPalette(), hic.getCustomAnchors());
+                continue;
+            }
             drawOneHiCLegend(g2, box.x, box.y, box.width, box.height,
-                    hic.getName(), limitsByTrack.get(String.valueOf(hic.getName())),
-                    hic.getTransform(), hic.getPalette());
+                    hic.getName(), limitsByTrack.get(trackKey(hic)),
+                    hic.getTransform(), hic.getPalette(), hic.getCustomAnchors());
         }
     }
 
@@ -3365,19 +3837,16 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     void drawHeatmapLegend(Graphics2D g2, int w, int h, CircularSettings s,
                            List<HiCTrack> visibleHics) {
         if (!s.heatmapLegend || s.heatmapLegendPosition == null) return;
-        if (s.heatmapLegendPosition == org.broad.igv.hic.HiCTrack.LegendPosition.NONE) return;
         List<CircularLayer> layers = visibleHeatmapLayers();
         if (layers.isEmpty()) return;
-        int idx = 0;
-        if (visibleHics != null) {
-            for (HiCTrack hic : visibleHics) {
-                if (hic.getLegendPosition() == s.heatmapLegendPosition) idx++;
-            }
-        }
+        var counts = new java.util.EnumMap<HiCTrack.LegendPosition,Integer>(HiCTrack.LegendPosition.class);
+        if (visibleHics != null) for (HiCTrack hic : visibleHics) counts.merge(ringLegend(hic),1,Integer::sum);
         for (CircularLayer layer : layers) {
             GenomicHeatmap hm = layer.heatmap;
-            if (hm == null) continue;
-            drawOneHeatmapLegend(g2, legendRect(w, h, s.heatmapLegendPosition, idx++),
+            var pos = layer.legend == null ? s.heatmapLegendPosition : layer.legend;
+            if (hm == null || pos==HiCTrack.LegendPosition.NONE) continue;
+            int idx = counts.merge(pos,1,Integer::sum)-1;
+            drawOneHeatmapLegend(g2, legendRect(w, h, pos, idx),
                     hm, layer, s);
         }
     }
@@ -3448,7 +3917,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
      *  label and track name. Package-private so the headless probe can render it directly. */
     static void drawOneHiCLegend(Graphics2D g2, int x, int y, int panelW, int panelH,
                                  String trackName, double[] limits, HiCTransform transform,
-                                 HiCColorScale.Palette palette) {
+                                 HiCColorScale.Palette palette, int[][] anchors) {
         double vmin = limits == null ? 0 : limits[0];
         double vmax = limits == null ? 1 : limits[1];
         if (!(vmax > vmin)) { vmin = 0; vmax = 1; }
@@ -3485,9 +3954,9 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             BufferedImage ramp = new BufferedImage(barW, barH, BufferedImage.TYPE_INT_RGB);
             for (int j = 0; j < barH; j++) {
                 double pos = barH > 1 ? j / (double) (barH - 1) : 0.0;   // 0 = bottom, 1 = top
-                double t = pos;                                          // bottom = vmin, top = vmax
+                double t = 1.0 - pos;                                    // row zero is the top
                 if (reverse) t = 1.0 - t;                                // keep NEG_LOG behaviour
-                int rgb = HiCColorScale.rgb(vmin + (vmax - vmin) * t, vmin, vmax, pal);
+                int rgb = HiCColorScale.rgb(vmin + (vmax - vmin) * t, vmin, vmax, pal, anchors);
                 for (int k = 0; k < barW; k++) ramp.setRGB(k, j, rgb);
             }
             g2.drawImage(ramp, barX, barTop, null);
@@ -3507,6 +3976,144 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         }
     }
 
+    /**
+     * One legend panel for "independent sector scales": a compact grid of per-sector colour ramps
+     * with their own min / max labels, laid out inside the same box as the shared legend.
+     * Rows / columns are chosen from the sector count so the cells never overlap or leave the
+     * box; with more sectors than fit, the last cell reports how many were not drawn.
+     *
+     * @param sectorNames sector labels in ring order (used for order and captions)
+     * @param sectorLimits sector name -> {vmin, vmax, floor} actually used for that sector
+     */
+    static void drawIndependentHiCLegend(Graphics2D g2, int x, int y, int panelW, int panelH,
+                                         String trackName, List<String> sectorNames,
+                                         Map<String, double[]> sectorLimits,
+                                         HiCTransform transform, HiCColorScale.Palette palette,
+                                         int[][] anchors) {
+        HiCColorScale.Palette pal = palette != null ? palette : HiCColorScale.Palette.RDYLBU_R;
+        Font oldFont = g2.getFont();
+        Color oldColor = g2.getColor();
+        try {
+            g2.setColor(new Color(255, 255, 255, 235));
+            g2.fillRoundRect(x, y, panelW, panelH, 8, 8);
+            g2.setColor(new Color(120, 120, 120));
+            g2.drawRoundRect(x, y, panelW, panelH, 8, 8);
+
+            g2.setColor(Color.DARK_GRAY);
+            g2.setFont(oldFont.deriveFont(Font.PLAIN, 10f));
+            FontMetrics tfm = g2.getFontMetrics();
+            String name = trackName == null ? "Hi-C" : trackName;
+            while (tfm.stringWidth(name) > panelW - 12 && name.length() > 4) {
+                name = name.substring(0, name.length() - 2) + "…";
+            }
+            g2.drawString(name, x + 6, y + 12);
+
+            // Entries in sector order; a sector whose tile was never drawn has no limits yet
+            // (it is simply skipped instead of inventing a scale).
+            List<String> labels = new ArrayList<>();
+            List<double[]> limitsList = new ArrayList<>();
+            if (sectorNames != null) {
+                for (String n : sectorNames) {
+                    double[] lim = sectorLimits == null ? null : sectorLimits.get(n);
+                    if (lim == null) continue;
+                    labels.add(n == null ? "" : n);
+                    limitsList.add(lim);
+                }
+            }
+            if (labels.isEmpty()) {
+                // Nothing measured yet (e.g. the very first paint): fall back to the shared ramp
+                // only if limits exist, otherwise the panel stays as a titled empty box.
+                return;
+            }
+
+            int n = labels.size();
+            int cols = n <= 4 ? 1 : n <= 9 ? 2 : n <= 16 ? 3 : n <= 24 ? 4 : 5;
+            int rows = (n + cols - 1) / cols;
+            final int maxRows = 8;
+            boolean clipped = false;
+            int capacity = cols * maxRows;
+            if (rows > maxRows) {
+                rows = maxRows;
+                clipped = true;
+            }
+            int areaX = x + 4;
+            int areaY = y + 17;
+            int areaW = panelW - 8;
+            int areaH = panelH - 21;
+            int cellW = Math.max(1, areaW / cols);
+            int cellH = Math.max(1, areaH / rows);
+            int shown = clipped ? capacity - 1 : n;
+
+            boolean reverse = transform == HiCTransform.NEG_LOG;
+            g2.setFont(oldFont.deriveFont(Font.PLAIN, Math.max(5f, Math.min(7f, cellH / 3.0f))));
+            FontMetrics fm = g2.getFontMetrics();
+            for (int i = 0; i < shown; i++) {
+                int col = i % cols;
+                int row = i / cols;
+                drawSectorLegendCell(g2, areaX + col * cellW, areaY + row * cellH, cellW, cellH,
+                        labels.get(i), limitsList.get(i), pal, anchors, reverse, fm);
+            }
+            if (clipped) {
+                // Last cell: how many sectors did not fit.
+                int col = shown % cols;
+                int row = shown / cols;
+                g2.setColor(new Color(90, 90, 90));
+                g2.drawString("+" + (n - shown), areaX + col * cellW + 1,
+                        areaY + row * cellH + fm.getAscent() + 1);
+            }
+        } finally {
+            g2.setFont(oldFont);
+            g2.setColor(oldColor);
+        }
+    }
+
+    /** One sector cell of the independent legend: vertical ramp + name + max / min labels. */
+    private static void drawSectorLegendCell(Graphics2D g2, int x, int y, int cellW, int cellH,
+                                             String label, double[] limits,
+                                             HiCColorScale.Palette palette, int[][] anchors,
+                                             boolean reverse, FontMetrics fm) {
+        double vmin = limits == null ? 0 : limits[0];
+        double vmax = limits == null ? 1 : limits[1];
+        if (!(vmax > vmin)) { vmin = 0; vmax = 1; }
+        int barW = Math.max(5, Math.min(10, cellW / 4));
+        int barH = Math.max(6, cellH - 2);
+        int barX = x;
+        int barY = y + 1;
+        for (int j = 0; j < barH; j++) {
+            double pos = barH > 1 ? j / (double) (barH - 1) : 0.0;   // 0 = bottom, 1 = top
+            double t = 1.0 - pos;                                    // row zero is the top (max)
+            if (reverse) t = 1.0 - t;
+            int rgb = HiCColorScale.rgb(vmin + (vmax - vmin) * t, vmin, vmax, palette, anchors);
+            g2.setColor(new Color(rgb));
+            g2.fillRect(barX, barY + j, barW, 1);
+        }
+        g2.setColor(new Color(100, 100, 100));
+        g2.drawRect(barX, barY, barW, barH);
+
+        int textX = barX + barW + 2;
+        int textW = Math.max(0, x + cellW - textX - 1);
+        String name = label == null ? "" : label;
+        g2.setColor(Color.DARK_GRAY);
+        g2.drawString(fitText(name, fm, textW), textX, y + fm.getAscent());
+        g2.setColor(Color.BLACK);
+        // Max at the top of the ramp, min at its bottom (same convention as the shared legend).
+        int maxY = Math.min(y + 2 * fm.getAscent(), barY + barH - 1);
+        g2.drawString(fitText(formatCompact(vmax), fm, textW), textX, maxY);
+        g2.drawString(fitText(formatCompact(vmin), fm, textW), textX, barY + barH - 1);
+    }
+
+    /** Truncate with an ellipsis so a legend label never spills out of its cell. */
+    private static String fitText(String text, FontMetrics fm, int maxW) {
+        if (text == null) return "";
+        if (maxW <= 0) return "";
+        if (fm.stringWidth(text) <= maxW) return text;
+        String t = text;
+        while (t.length() > 1 && fm.stringWidth(t + "…") > maxW) {
+            t = t.substring(0, t.length() - 1);
+        }
+        return t + "…";
+    }
+
     private static String formatCompact(double v) {
         double a = Math.abs(v);
         if (a < 1e-9) return "0";
@@ -3521,38 +4128,62 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    private void submitSignal(DataTrack track, String key, String chr, int start, int end, int zoom, int count,
+                              Map<String,float[]> cache, Set<String> pending) {
+        long epoch = loadEpoch;
+        readerFor(track).submit(() -> {
+            if (loadEpoch != epoch || !pending.contains(key)) return;
+            float[] bins;
+            try {
+                bins = org.broad.igv.track.SignalBins.read(track, chr, start, end, zoom, count);
+            } catch (RuntimeException e) {
+                if (epoch != loadEpoch) return;
+                log.warn("Signal read failed for " + track.getName() + " on " + chr, e);
+                bins = null;
+            }
+            final float[] ready = bins;
+            SwingUtilities.invokeLater(() -> {
+                if (epoch != loadEpoch || !pending.remove(key)) return;
+                if (ready == null) {
+                    readFailures.add(key);
+                    float[] missing = new float[count];
+                    java.util.Arrays.fill(missing, Float.NaN);
+                    cache.put(key, missing);
+                } else {
+                    readFailures.remove(key);
+                    cache.put(key, ready);
+                }
+                dataArrived();
+            });
+        });
+    }
+
     /** Load per-bin scores for bigWig/bedGraph tracks (background, cached). */
+    private java.util.Collection<String> signalChromosomes(Genome genome) {
+        String chr = FrameManager.getDefaultFrame().getChrName();
+        if (FrameManager.isGeneListMode()) {
+            Set<String> names = new java.util.LinkedHashSet<>();
+            for (ReferenceFrame frame : FrameManager.getFrames()) names.add(frame.getChrName());
+            return names;
+        }
+        if (chr != null && !Globals.CHR_ALL.equals(chr) && genome.getChromosome(chr)!=null)
+            return java.util.List.of(chr);
+        return genome.getLongChromosomeNames();
+    }
+
     private void ensureDataLoaded(Genome genome) {
-        if (genome == null || ringTracks.isEmpty()) return;
+        if (genome == null || ringTracks.isEmpty() || isExportFrozen()) return;
         for (Track t : ringTracks) {
             if (!(t instanceof DataTrack)) continue;
-            for (String chr : genome.getLongChromosomeNames()) {
+            for (String chr : signalChromosomes(genome)) {
                 org.broad.igv.feature.Chromosome c = genome.getChromosome(chr);
                 if (c == null) continue;
                 if (!settings.shownChromosomes.isEmpty() && !settings.shownChromosomes.contains(chr)) continue;
-                final String key = t.getName() + "|" + chr;
+                final String key = trackKey(t) + "|" + chr;
                 if (dataCache.containsKey(key) || !dataPending.add(key)) continue;
                 final int len = c.getLength();
-                featureLoader.submit(() -> {
-                    float[] bins = new float[DATA_BINS];
-                    int binLen = Math.max(1, len / DATA_BINS);
-                    try {
-                        for (int i = 0; i < DATA_BINS; i++) {
-                            int st = i * binLen;
-                            int en = Math.min(len, st + binLen);
-                            if (st >= len) { bins[i] = Float.NaN; continue; }
-                            // zoom 0 + null frameName -> fresh fine-grained summary per bin
-                            // (avoids the coarse whole-genome summary / frame cache thrash that
-                            //  made every bin ~constant, so all bars were full height).
-                            bins[i] = t.getRegionScore(chr, st, en, 0, RegionScoreType.SCORE, null);
-                        }
-                    } catch (Throwable ex) {
-                        java.util.Arrays.fill(bins, Float.NaN);
-                    }
-                    dataCache.put(key, bins);
-                    dataPending.remove(key);
-                    SwingUtilities.invokeLater(this::invalidateRing);
-                });
+                int zoom = zoomForBinSize(len, Math.max(1,len/DATA_BINS));
+                submitSignal((DataTrack)t, key, chr, 0, len, zoom, DATA_BINS, dataCache, dataPending);
             }
         }
     }
@@ -3565,46 +4196,57 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
      * bins are cached by window signature and computed in the background; the method returns
      * {@code null} while a re-sample is still pending (the ring repaints when it finishes).
      */
-    private float[] binsFor(Track track, ChrInfo c) {
+    float[] binsFor(Track track, ChrInfo c) {
         double span = c.viewSpan();
         if (span >= c.length * 0.999) {
-            return dataCache.get(track.getName() + "|" + c.chrKey());
+            return dataCache.get(trackKey(track) + "|" + c.chrKey());
         }
         long ws = (long) Math.floor(c.viewStart);
         long we = (long) Math.ceil(c.viewEnd);
         long binBp = Math.max(1, (long) Math.ceil(span / ADAPTIVE_BINS));
         int n = (int) Math.max(2, Math.ceil(span / binBp));
-        String key = track.getName() + "|" + c.chrKey() + "|" + ws + "_" + we + "_" + binBp;
+        String key = windowKey(track, c);
         float[] hit = adaptiveCache.get(key);
         if (hit != null) return hit;
+        // While an export snapshot is frozen no new resample task may be submitted; the
+        // warnings / readiness checks simply see the cached bins (or report them missing).
+        if (isExportFrozen()) return null;
         if (adaptivePending.add(key)) {                 // submit at most once per window signature
-            final int fn = n, fbp = (int) binBp;
-            // zoom=0 maps to the COARSEST precomputed summary, so a small window would get the
-            // same value in every bin (flat bars). Pick a zoom whose bin size is <= fbp.
-            final int fzoom = zoomForBinSize(c.length, binBp);
-            final long fws = ws, fwe = we;
-            final String fchr = c.chrKey();
-            final DataTrack dt = (DataTrack) track;
-            featureLoader.submit(() -> {
-                float[] bins = new float[fn];
-                try {
-                    for (int i = 0; i < fn; i++) {
-                        long st = fws + (long) i * fbp;
-                        long en = Math.min(fwe, st + fbp);
-                        if (st >= fwe) { bins[i] = Float.NaN; continue; }
-                        bins[i] = dt.getRegionScore(fchr, (int) st, (int) en, fzoom, RegionScoreType.SCORE, null);
-                    }
-                } catch (Throwable ex) {
-                    java.util.Arrays.fill(bins, Float.NaN);
-                }
-                adaptiveCache.put(key, bins);
-                adaptivePending.remove(key);
-                // Soft cap so the cache cannot grow without bound across many zoom levels.
-                if (adaptiveCache.size() > 4000) adaptiveCache.clear();
-                SwingUtilities.invokeLater(this::invalidateRing);
-            });
+            submitSignal((DataTrack)track, key, c.chrKey(), (int)ws, (int)we, zoomForBinSize(c.length, binBp),
+                    n, adaptiveCache, adaptivePending);
         }
         return null;
+    }
+
+    private String windowKey(Track track, ChrInfo sector) {
+        long bin = Math.max(1, (long) Math.ceil(sector.viewSpan() / ADAPTIVE_BINS));
+        return trackKey(track) + "|" + sector.chrKey() + "|" + (long)Math.floor(sector.viewStart)
+                + "_" + (long)Math.ceil(sector.viewEnd) + "_" + bin;
+    }
+
+    // Drop superseded zoom reads before they reach a local disk or remote source. Keep
+    // every current facet, including distinct windows on the same chromosome.
+    void retainCurrentWindows(List<ChrInfo> sectors) {
+        Set<String> keep = new HashSet<>();
+        for (Track t : ringTracks) if (t instanceof DataTrack) {
+            for (ChrInfo sector : sectors) if (sector.viewSpan() < sector.length * 0.999)
+                keep.add(windowKey(t, sector));
+        }
+        adaptivePending.retainAll(keep);
+        // Never evict the first visible facet while loading the last one.
+        visibleWindows = keep.size();
+        if (adaptiveCache.size() > PerformanceSettings.WINDOWS) {
+            synchronized (adaptiveCache) {
+                var iter = adaptiveCache.keySet().iterator();
+                while (adaptiveCache.size() > PerformanceSettings.WINDOWS && iter.hasNext()) {
+                    String key = iter.next();
+                    if (!keep.contains(key)) {
+                        iter.remove();
+                        readFailures.remove(key);
+                    }
+                }
+            }
+        }
     }
 
     /** IGV zoom level whose per-bin resolution (chrLen / (2^z * 700)) is at most {@code binBp},
@@ -3634,7 +4276,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         java.util.Map<String, float[]> map = new java.util.HashMap<>();
         for (Track t : ringTracks) {
             if (!(t instanceof DataTrack)) continue;
-            TrackRingConfig cfg = getRingConfig(t.getName());
+            TrackRingConfig cfg = getRingConfig(trackKey(t));
             if (cfg.yGroup == null) continue;
             float[] r = map.get(cfg.yGroup);
             if (r == null) { r = new float[]{Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}; map.put(cfg.yGroup, r); }
@@ -3654,7 +4296,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         java.util.Map<String, java.util.Map<String, float[]>> map = new java.util.HashMap<>();
         for (Track t : ringTracks) {
             if (!(t instanceof DataTrack)) continue;
-            TrackRingConfig cfg = getRingConfig(t.getName());
+            TrackRingConfig cfg = getRingConfig(trackKey(t));
             if (cfg.yGroup == null) continue;
             java.util.Map<String, float[]> perGene = map.computeIfAbsent(cfg.yGroup, k -> new java.util.HashMap<>());
             for (ChrInfo c : chrs) {
@@ -3670,7 +4312,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
     }
 
     /** Draw a continuous data track (bigWig/bedGraph) as Bar / Point / Line / Heatmap. */
-    private void drawDataRing(Graphics2D g2, double cx, double cy, double bandInner, double bandOuter,
+    void drawDataRing(Graphics2D g2, double cx, double cy, double bandInner, double bandOuter,
                               List<ChrInfo> chrs, List<double[]> sec, Track track, TrackRingConfig cfg,
                               java.util.function.Function<ChrInfo, float[]> sharedRange) {
         double bandH = bandOuter - bandInner;
@@ -3710,9 +4352,6 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
             }
             boolean flat = (mx - mn) <= 1e-9f;
             double denom = mx - mn;
-            // IGV draws bars from a baseline at value 0 (scaled by the range), not from min.
-            double baseR = flat ? bandInner : bandInner + bandH * clamp01((0.0 - mn) / denom);
-
             if ("Line".equalsIgnoreCase(type)) {
                 java.awt.geom.Path2D.Double path = new java.awt.geom.Path2D.Double();
                 boolean pen = false;
@@ -3731,6 +4370,15 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 continue;
             }
 
+            if (!"Heatmap".equalsIgnoreCase(type) && !"Point".equalsIgnoreCase(type)) {
+                Path2D bars = signalBarPath(cx, cy, bandInner, bandOuter, f0, span, b, mn, mx);
+                if (bars.getCurrentPoint() != null) {
+                    g2.setColor(cfg.color);
+                    g2.fill(bars);
+                }
+                continue;
+            }
+
             for (int k = 0; k < n; k++) {
                 float v = b[k];
                 if (Float.isNaN(v) || Float.isInfinite(v)) continue;
@@ -3742,16 +4390,56 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
                 if ("Heatmap".equalsIgnoreCase(type)) {
                     g2.setColor(ramp(t));
                     g2.fill(annularPath(cx, cy, bandInner, bandOuter, a0, a1));
-                } else if ("Point".equalsIgnoreCase(type)) {
+                } else {
                     Point2D p = polar(cx, cy, bandInner + bandH * t, (a0 + a1) / 2.0);
                     g2.setColor(cfg.color);
                     g2.fill(new java.awt.geom.Ellipse2D.Double(p.getX() - 1.2, p.getY() - 1.2, 2.4, 2.4));
-                } else { // Bar: from the value-0 baseline to the value radius (IGV wig style)
-                    double rBar = bandInner + bandH * t;
-                    fillArc(g2, cx, cy, Math.min(baseR, rBar), Math.max(baseR, rBar), a0, a1, cfg.color);
                 }
             }
         }
+    }
+
+    /** Fill a sector once. Separate antialiased wedges leave radial seams at shared edges. */
+    private static Path2D signalBarPath(double cx, double cy, double inner, double outer,
+                                        double start, double span, float[] bins, double min, double max) {
+        Path2D.Double path = new Path2D.Double();
+        if (bins.length == 0 || span <= 0 || outer <= inner || !Double.isFinite(min) || !Double.isFinite(max))
+            return path;
+        double height = outer - inner;
+        boolean flat = max - min <= 1e-9;
+        double baseline = flat ? inner : inner + height * clamp01(-min / (max - min));
+        double width = span / bins.length;
+        // Both edges use the same angular subdivision, even for very short bars.
+        int steps = Math.max(1, (int) Math.ceil(width * 720));
+        int first = -1;
+        boolean outward = false;
+        for (int i = 0; i <= bins.length; i++) {
+            double value = i < bins.length ? bins[i] : Double.NaN;
+            double radius = baseline;
+            if (Double.isFinite(value) && value != 0) {
+                radius = inner + height * (flat ? 0.5 : clamp01((value - min) / (max - min)));
+            }
+            double angle = start + width * i;
+            if (first >= 0 && (radius == baseline || (radius > baseline) != outward)) {
+                // Return along the zero arc, never across a gap or through the ring centre.
+                Point2D end = polar(cx, cy, baseline, angle);
+                path.lineTo(end.getX(), end.getY());
+                appendArc(path, cx, cy, baseline, angle, start + width * first, steps * (i - first));
+                path.closePath();
+                first = -1;
+            }
+            if (radius == baseline) continue;
+            if (first < 0) {
+                first = i;
+                outward = radius > baseline;
+                Point2D base = polar(cx, cy, baseline, angle);
+                path.moveTo(base.getX(), base.getY());
+            }
+            Point2D edge = polar(cx, cy, radius, angle);
+            path.lineTo(edge.getX(), edge.getY());
+            appendArc(path, cx, cy, radius, angle, start + width * (i + 1), steps);
+        }
+        return path;
     }
 
     /** White -> deep-blue sequential ramp for data heatmaps. */
@@ -3773,7 +4461,7 @@ public class CircularViewPanel extends JPanel implements IGVEventObserver {
         drawFeatureBand(g2, cx, cy, bandInner, bandOuter, chrs, sec, cfg,
                 name -> {
                     java.util.List<Feature> g = geneFeatures.get(name);
-                    return g != null ? g : featureCache.get(ft.getName() + "|" + name);
+                    return g != null ? g : featureCache.get(trackKey(ft) + "|" + name);
                 });
     }
 

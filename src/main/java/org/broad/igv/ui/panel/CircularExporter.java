@@ -20,6 +20,7 @@ import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.IOException;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
@@ -42,8 +43,15 @@ import java.util.Locale;
 public final class CircularExporter {
 
     /** Output formats offered in the Export menu. */
+    public interface Figure {
+        Color getBackground();
+        void renderTo(Graphics2D graphics, int width, int height);
+    }
+
     public enum Format {
         PNG("PNG image", "png"),
+        PNG_ALPHA("PNG transparent", "png"),
+        TIFF("TIFF image", "tif"),
         SVG("SVG vector", "svg"),
         PDF("PDF vector", "pdf");
 
@@ -78,16 +86,57 @@ public final class CircularExporter {
      * @param h     output height in pixels
      * @param dpi   resolution used for PNG metadata and the PDF page size
      */
-    public static void export(CircularViewPanel panel, File file, Format fmt,
+    public static void export(Figure panel, File file, Format fmt,
                               int w, int h, int dpi) throws Exception {
-        w = Math.max(MIN_EDGE, w);
-        h = Math.max(MIN_EDGE, h);
-        dpi = Math.max(1, dpi);
-        switch (fmt) {
-            case PNG: exportPng(panel, file, w, h, dpi); break;
-            case SVG: exportSvg(panel, file, w, h, dpi); break;
-            case PDF: exportPdf(panel, file, w, h, dpi); break;
-            default: throw new IllegalArgumentException("Unknown format: " + fmt);
+        exportChecked(panel, file, fmt, w, h, dpi, "");
+    }
+
+    /**
+     * Verify the export is ready. When the panel's export snapshot is frozen this cannot submit
+     * new load tasks, so the warning text stays identical to the one the dialog showed (and the
+     * user accepted); {@code accepted} is compared against that same snapshot.
+     */
+    private static void checkReady(Figure figure, String accepted) throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Export cancelled.");
+        if (!(figure instanceof CircularViewPanel panel)) return;
+        String issues = panel.exportWarnings();
+        if (panel.pendingCount() > 0) throw new IOException("Still loading regions. Retry when loading completes.");
+        if (!issues.isEmpty() && !issues.equals(accepted)) throw new IOException(issues);
+    }
+
+    static void exportChecked(Figure panel, File file, Format fmt, int w, int h, int dpi,
+                              String accepted) throws Exception {
+        checkReady(panel, accepted);
+        // Freeze the load state for the rest of the export: the post-render checkReady() must
+        // not submit fresh loads (which would flip pendingCount > 0 and reject an otherwise
+        // complete render). Nested freezes are reference-counted, so a caller that already
+        // froze its snapshot keeps ownership until it unfreezes.
+        CircularViewPanel circular = panel instanceof CircularViewPanel p ? p : null;
+        boolean froze = circular != null && !circular.isExportFrozen();
+        if (froze) circular.freezeExport();
+        try {
+            w = Math.max(MIN_EDGE, w);
+            h = Math.max(MIN_EDGE, h);
+            dpi = Math.max(1, dpi);
+            if (w > MAX_EDGE || h > MAX_EDGE) throw new IllegalArgumentException("Image dimensions exceed " + MAX_EDGE);
+            Runtime runtime = Runtime.getRuntime();
+            long available = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory();
+            if (fmt != Format.SVG && fmt != Format.PDF && 12L * w * h > available)
+                throw new IOException("Estimated image memory exceeds the available heap. Reduce width and height.");
+            var target = file.toPath().toAbsolutePath();
+            var tmp = java.nio.file.Files.createTempFile(target.getParent(), "myigv-", "." + fmt.extension);
+            try {
+                switch (fmt) {
+                    case PNG, PNG_ALPHA, TIFF -> exportRaster(panel, tmp.toFile(), w, h, dpi, fmt);
+                    case SVG -> exportSvg(panel, tmp.toFile(), w, h, dpi);
+                    case PDF -> exportPdf(panel, tmp.toFile(), w, h, dpi);
+                }
+                // The first matrix read can fail during drawing. Keep the previous file intact.
+                checkReady(panel, accepted);
+                org.broad.igv.util.DerivedFiles.publish(tmp, target);
+            } finally { java.nio.file.Files.deleteIfExists(tmp); }
+        } finally {
+            if (froze) circular.unfreezeExport();
         }
     }
 
@@ -95,18 +144,32 @@ public final class CircularExporter {
     //  PNG
     // ------------------------------------------------------------------
 
-    private static void exportPng(CircularViewPanel panel, File file, int w, int h, int dpi)
+    private static void exportRaster(Figure panel, File file, int w, int h, int dpi, Format fmt)
             throws Exception {
-        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        BufferedImage img = new BufferedImage(w, h, fmt == Format.PNG_ALPHA ? BufferedImage.TYPE_INT_ARGB : BufferedImage.TYPE_INT_RGB);
         Graphics2D g2 = img.createGraphics();
         try {
             g2.setColor(panel.getBackground() == null ? Color.WHITE : panel.getBackground());
-            g2.fillRect(0, 0, w, h);
+            if (fmt != Format.PNG_ALPHA) g2.fillRect(0, 0, w, h);
             panel.renderTo(g2, w, h);
         } finally {
             g2.dispose();
         }
-        writePng(img, file, dpi);
+        if (fmt == Format.TIFF) {
+            ImageWriter writer = ImageIO.getImageWritersByFormatName("TIFF").next();
+            try (var out = ImageIO.createImageOutputStream(file)) {
+                writer.setOutput(out);
+                var params = writer.getDefaultWriteParam();
+                var metadata = writer.getDefaultImageMetadata(new javax.imageio.ImageTypeSpecifier(img), params);
+                var dir = javax.imageio.plugins.tiff.TIFFDirectory.createFromMetadata(metadata);
+                for (int number : new int[]{282,283}) {
+                    dir.addTIFFField(new javax.imageio.plugins.tiff.TIFFField(dir.getTag(number),
+                            javax.imageio.plugins.tiff.TIFFTag.TIFF_RATIONAL, 1, new long[][]{{dpi,1}}));
+                }
+                dir.addTIFFField(new javax.imageio.plugins.tiff.TIFFField(dir.getTag(296), 2));
+                writer.write(null, new javax.imageio.IIOImage(img,null,dir.getAsMetadata()),params);
+            } finally { writer.dispose(); }
+        } else writePng(img, file, dpi);
     }
 
     /** Encode a PNG and record the resolution in its {@code pHYs} chunk (1 m = 1000 mm). */
@@ -163,7 +226,7 @@ public final class CircularExporter {
     //  SVG (Batik)
     // ------------------------------------------------------------------
 
-    private static void exportSvg(CircularViewPanel panel, File file, int w, int h, int dpi)
+    private static void exportSvg(Figure panel, File file, int w, int h, int dpi)
             throws Exception {
         DOMImplementation domImpl = GenericDOMImplementation.getDOMImplementation();
         Document doc = domImpl.createDocument("http://www.w3.org/2000/svg", "svg", null);
@@ -183,7 +246,41 @@ public final class CircularExporter {
     //  PDF (OpenPDF PdfGraphics2D: a Graphics2D that emits PDF operators)
     // ------------------------------------------------------------------
 
-    private static void exportPdf(CircularViewPanel panel, File file, int w, int h, int dpi)
+    static void mergePdf(java.util.List<java.nio.file.Path> pages, java.nio.file.Path output) throws Exception {
+        if (pages.isEmpty()) return;
+        var tmp = java.nio.file.Files.createTempFile(output.toAbsolutePath().getParent(), "merge-", ".part");
+        try {
+            writeMergedPdf(pages, tmp);
+            // Replace a previous combined PDF (exporting a multi-page figure twice must work).
+            try {
+                java.nio.file.Files.move(tmp, output,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                java.nio.file.Files.move(tmp, output, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally { java.nio.file.Files.deleteIfExists(tmp); }
+    }
+
+    private static void writeMergedPdf(java.util.List<java.nio.file.Path> pages, java.nio.file.Path tmp) throws Exception {
+        var doc=new com.lowagie.text.Document();
+        try (var stream=java.nio.file.Files.newOutputStream(tmp)) {
+            var pdf=new com.lowagie.text.pdf.PdfCopy(doc,stream);
+            doc.open();
+            try {
+                for (var page:pages) {
+                    if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
+                    var reader=new com.lowagie.text.pdf.PdfReader(page.toString());
+                    try {
+                        pdf.addPage(pdf.getImportedPage(reader,1));
+                        pdf.freeReader(reader);
+                    } finally { reader.close(); }
+                }
+            } finally { doc.close(); }
+        }
+    }
+
+    private static void exportPdf(Figure panel, File file, int w, int h, int dpi)
             throws Exception {
         // Page size in PostScript points (1 inch = 72 pt), so the figure has the physical
         // size implied by w px at the requested dpi.
@@ -380,24 +477,72 @@ public final class CircularExporter {
                 if (r != JOptionPane.YES_OPTION) return;
             }
 
-            lastWidth = w;
-            lastHeight = h;
-            lastDpi = dpi;
-
-            Cursor old = dlg.getCursor();
-            dlg.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+            if (org.broad.igv.feature.genome.GenomeManager.getInstance().getCurrentGenome() == null) {
+                JOptionPane.showMessageDialog(dlg,"Load a genome first."); return;
+            }
+            // Freeze ONE readiness snapshot: the first exportWarnings() is the single allowed
+            // loading pass; after this point no new load task may be submitted. The warnings the
+            // user confirms and every checkReady() run by exportChecked() are evaluated against
+            // this same frozen snapshot, so a cooldown expiring or a late submission can no
+            // longer reject an export the user already confirmed.
+            String warning = panel.exportWarnings();
+            panel.freezeExport();
             try {
-                export(panel, out, f, w, h, dpi);
-                result[0] = out;
-                if (out.getParentFile() != null) lastDir = out.getParentFile();
-                dlg.dispose();
-            } catch (Exception ex) {
-                JOptionPane.showMessageDialog(dlg,
-                        "Export failed: " + ex.getClass().getSimpleName()
-                                + (ex.getMessage() == null ? "" : "\n" + ex.getMessage()),
-                        "Export", JOptionPane.ERROR_MESSAGE);
+                if (panel.pendingCount() > 0) {
+                    JDialog wait = new JDialog(dlg, "Preparing figure", true);
+                    JLabel status = new JLabel("Loading data…", SwingConstants.CENTER);
+                    JButton stop = new JButton("Cancel export");
+                    boolean[] complete = {false};
+                    stop.addActionListener(ev -> wait.dispose());
+                    wait.add(status); wait.add(stop, BorderLayout.SOUTH);
+                    wait.setSize(340,130); wait.setLocationRelativeTo(dlg);
+                    javax.swing.Timer poll = new javax.swing.Timer(250, ev -> {
+                        int count = panel.pendingCount();
+                        status.setText("Loading " + count + " regions…");
+                        if (count == 0) {
+                            complete[0] = true;
+                            wait.dispose();
+                        }
+                    });
+                    poll.start(); wait.setVisible(true); poll.stop();
+                    if (!complete[0] || panel.pendingCount() > 0) return;
+                    // Recomputed from the frozen snapshot: no fresh loads are submitted here.
+                    warning = panel.exportWarnings();
+                }
+                boolean allLinks = false;
+                if (!warning.isEmpty()) {
+                    Object[] choices = {"Cancel", "Export current view", "Export with all eligible links"};
+                    int choice = JOptionPane.showOptionDialog(dlg, warning, "Check figure data",
+                            JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, choices, choices[0]);
+                    if (choice < 1) return;
+                    allLinks = choice == 2;
+                }
+                lastWidth = w;
+                lastHeight = h;
+                lastDpi = dpi;
+
+                Cursor old = dlg.getCursor();
+                dlg.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+                try {
+                    int limit = panel.getSettings().linkRecordLimit;
+                    try {
+                        if (allLinks) panel.getSettings().linkRecordLimit = Integer.MAX_VALUE;
+                        String accepted = allLinks ? warning.replaceFirst("(?m)^Link limit .*\\R?", "") : warning;
+                        exportChecked(panel, out, f, w, h, dpi, accepted);
+                    } finally { panel.getSettings().linkRecordLimit = limit; }
+                    result[0] = out;
+                    if (out.getParentFile() != null) lastDir = out.getParentFile();
+                    dlg.dispose();
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(dlg,
+                            "Export failed: " + ex.getClass().getSimpleName()
+                                    + (ex.getMessage() == null ? "" : "\n" + ex.getMessage()),
+                            "Export", JOptionPane.ERROR_MESSAGE);
+                } finally {
+                    dlg.setCursor(old);
+                }
             } finally {
-                dlg.setCursor(old);
+                panel.unfreezeExport();
             }
         });
 

@@ -161,18 +161,29 @@ public final class CoolerSource implements HiCSource {
                 block = loadBlock(blockIndex);
                 cache.put(blockIndex, block);
             }
+            readError = false;      // a successful read ends the previous error round
             return block.get(row, col);
         } catch (IOException | RuntimeException e) {
-            // getValue runs once per pixel; report once instead of flooding the log.
-            if (!readFailureLogged) {
-                readFailureLogged = true;
+            // getValue runs once per pixel; report at most one line per window, independent
+            // of the recovery state so fail / recover / fail cannot flood the log either.
+            readError = true;
+            long now = System.currentTimeMillis();
+            long last = lastReadErrorLogMs;
+            if (last == 0 || now - last >= READ_ERROR_LOG_INTERVAL_MS || now < last) {
+                lastReadErrorLogMs = now;
                 log.error("Failed to read cooler pixels in " + path + " [" + prefix + "]", e);
             }
-            return 0;
+            return Double.NaN;
         }
     }
 
-    private boolean readFailureLogged;
+    /** True when the most recent read failed; cleared by the next successful read / close. */
+    private volatile boolean readError;
+    private static final long READ_ERROR_LOG_INTERVAL_MS = 10_000L;
+    private volatile long lastReadErrorLogMs;
+
+    @Override
+    public boolean hasReadErrors() { return readError; }
 
     private RowBlock loadBlock(int blockIndex) throws IOException {
         final int first = blockIndex * ROWS_PER_BLOCK;
@@ -223,8 +234,10 @@ public final class CoolerSource implements HiCSource {
 
     /** The HDF5 file is owned by HdfSource (shared across resolutions); only drop cached rows. */
     @Override
-    public void close() {
+    public synchronized void close() {
         cache.clear();
+        readError = false;
+        lastReadErrorLogMs = 0;
     }
 
     /** Pixels for a contiguous range of rows, addressed by offsets into the flat arrays. */

@@ -38,10 +38,22 @@ public class HicFileSource implements HiCSource {
 
     /** Rough per-entry overhead of the HashMap holding one block's contacts. */
     private static final int BYTES_PER_RECORD = 48;
-    private static final long MAX_CACHE_BYTES = 512L * 1024 * 1024;
+    private static final long MAX_CACHE_BYTES = org.broad.igv.ui.panel.PerformanceSettings.CONTACT_MB * 1048576L;
 
-    /** One warning per file is enough; getValue is called once per pixel. */
-    private boolean blockReadFailureLogged;
+    /**
+     * True when the most recent read failed (a grey cell / read-error warning). The next
+     * successful read clears it, so one transient bad block no longer poisons every later
+     * render, figure and export until the track is rebuilt.
+     */
+    private volatile boolean readError;
+
+    /**
+     * Rate limit for the error log: getValue runs once per pixel, so a failing block can fail
+     * thousands of times. One line per window is enough, and the window is independent of
+     * {@link #readError} so a fail / recover / fail cycle cannot flood the log either.
+     */
+    private static final long READ_ERROR_LOG_INTERVAL_MS = 10_000L;
+    private volatile long lastReadErrorLogMs;
 
     /**
      * Upper bound on how many bins may span the window. Beyond this the matrix needs
@@ -73,6 +85,10 @@ public class HicFileSource implements HiCSource {
 
     private final List<String> chromosomes = new ArrayList<>();
     private final Map<String, Integer> chromIndex = new HashMap<>();
+    /** Session projection of the bin layout, read lock-free by the EDT and by File readers. */
+    private record BinLayout(int[] offsets, int[] counts, int totalBins) {}
+    private volatile BinLayout binLayout;
+
     private final int[] chromLengths;
     private final int[] chromOffsets;
     private final int[] chromBinCounts;
@@ -172,6 +188,9 @@ public class HicFileSource implements HiCSource {
             chromBinCounts[i] = (chromLengths[i] + binSize - 1) / binSize;
             offset += chromBinCounts[i];
         }
+        // Publish an immutable snapshot last: readers that do not take the monitor (the EDT's
+        // getChromBinRange) never see a half-updated offset / count pair.
+        binLayout = new BinLayout(chromOffsets.clone(), chromBinCounts.clone(), offset);
         return offset;
     }
 
@@ -191,6 +210,7 @@ public class HicFileSource implements HiCSource {
         pairBlocks.clear();
         blockCache.clear();
         cachedBytes = 0;
+        readError = false;      // a new resolution starts a new read round
         log.info("Hi-C resolution -> " + binSize + " bp, " + totalBins + " bins");
     }
 
@@ -272,7 +292,8 @@ public class HicFileSource implements HiCSource {
 
     @Override
     public int getBinCount() {
-        return totalBins;
+        BinLayout layout = binLayout;
+        return layout == null ? totalBins : layout.totalBins();
     }
 
     @Override
@@ -281,7 +302,11 @@ public class HicFileSource implements HiCSource {
         if (idx < 0) {
             return null;
         }
-        return new int[]{chromOffsets[idx], chromOffsets[idx] + chromBinCounts[idx]};
+        // Lock-free: runs on the EDT (paint) while a background render may be reading blocks.
+        BinLayout layout = binLayout;
+        int[] offsets = layout != null ? layout.offsets() : chromOffsets;
+        int[] counts = layout != null ? layout.counts() : chromBinCounts;
+        return new int[]{offsets[idx], offsets[idx] + counts[idx]};
     }
 
     @Override
@@ -336,6 +361,7 @@ public class HicFileSource implements HiCSource {
         try {
             ChromPairBlocks cp = blocksFor(c1, c2);
             if (cp == null || cp.blockBinCount <= 0) {
+                readError = false;
                 return 0;
             }
 
@@ -348,24 +374,33 @@ public class HicFileSource implements HiCSource {
             int blockId = blockRow * cp.blockColCount + blockCol;
 
             HicBlock block = getBlock(blockId, cp);
+            readError = false;      // a successful read ends the previous error round
             return block == null ? 0 : block.get(localX, localY);
 
         } catch (IOException e) {
             // getValue runs once per pixel: reporting every failure floods the log with
-            // millions of identical lines and hides the real one.
-            if (!blockReadFailureLogged) {
-                blockReadFailureLogged = true;
-                log.error("Failed to read .hic block; further failures are not reported", e);
+            // millions of identical lines. Rate-limit independently of recovery so a
+            // fail / recover / fail cycle cannot spam the log either.
+            readError = true;
+            long now = System.currentTimeMillis();
+            long last = lastReadErrorLogMs;
+            if (last == 0 || now - last >= READ_ERROR_LOG_INTERVAL_MS || now < last) {
+                lastReadErrorLogMs = now;
+                log.error("Failed to read .hic block; further failures are rate-limited", e);
             }
-            return 0;
+            return Double.NaN;
         }
     }
+
+    public boolean hasReadErrors() { return readError; }
 
     @Override
     public synchronized void close() throws IOException {
         blockCache.clear();
         cachedBytes = 0;
         pairBlocks.clear();
+        readError = false;
+        lastReadErrorLogMs = 0;
         stream.close();
     }
 
@@ -455,6 +490,65 @@ public class HicFileSource implements HiCSource {
         ChromPairBlocks cp = readBlockIndex(pos);
         pairBlocks.put(key, cp);
         return cp;
+    }
+
+    public String assembly() { return genome; }
+
+    private record Vector(long position, int size) {}
+    private Map<String, Vector> normIndex;
+
+    /** Version 8 stores divisors after the normalized distance curves. Read only visible bins. */
+    @Override
+    public synchronized double[] normalizationFactors(String chr, int[] selected, String method) throws IOException {
+        if (version != 8) throw new IOException("Normalization vectors require a version 8 .hic file.");
+        int chromosome = indexOf(chr);
+        if (chromosome < 0) throw new IOException("Not found: " + chr);
+        if (normIndex == null) {
+            Map<String,Vector> index = new HashMap<>();
+            seek(masterIndexPos);
+            int bytes = readInt();
+            if (bytes < 0 || masterIndexPos + 8L + bytes > stream.length())
+                throw new IOException("Missing normalization footer.");
+            seek(masterIndexPos + 4L + bytes);
+            int curves = readInt();
+            if (curves < 0 || curves > 10000) throw new IOException("Invalid normalization curves.");
+            for (int i=0; i<curves; i++) {
+                readCString(); readCString(); readInt();
+                int count=readInt();
+                if (count<0 || count*8L>stream.length()-cursor()) throw new IOException("Invalid expected values.");
+                skip(count*8L);
+                int factors=readInt();
+                if (factors<0 || factors*12L>stream.length()-cursor()) throw new IOException("Invalid factors.");
+                skip(factors*12L);
+            }
+            int entries=readInt();
+            if(entries<0 || entries>1000000) throw new IOException("Invalid normalization index.");
+            for (int i=0; i<entries; i++) {
+                String name=readCString();
+                int ci=readInt();
+                String unit=readCString();
+                int resolution=readInt();
+                long position=readLong();
+                int size=readInt();
+                if ("BP".equals(unit)) index.put(name+"|"+ci+"|"+resolution,new Vector(position,size));
+            }
+            normIndex=index;
+        }
+        Vector vector=normIndex.get(method+"|"+chromosome+"|"+binSize);
+        if (vector==null) throw new IOException("No "+method+" vector for "+chr+" at "+binSize+" bp.");
+        seek(vector.position);
+        int n=readInt();
+        if(n<0 || 4L+8L*n>vector.size) throw new IOException("Invalid normalization vector.");
+        double[] weights=new double[selected.length];
+        for(int i=0;i<selected.length;i++) {
+            int local=selected[i]-chromOffsets[chromosome];
+            if(local<0||local>=n) throw new IOException("Bin outside normalization vector.");
+            long offset=vector.position+4+local*8L;
+            if(offset!=cursor()) seek(offset);
+            double value=Double.longBitsToDouble(readLong());
+            weights[i]=Double.isFinite(value)&&value>0 ? 1/value : Double.NaN;
+        }
+        return weights;
     }
 
     private Map<String, Long> readMasterIndex() throws IOException {
@@ -715,12 +809,13 @@ public class HicFileSource implements HiCSource {
         return lo | (hi << 32);
     }
 
+    private long cursor() { return filePos - (bufValid - bufPos); }
+
     private void skip(long n) throws IOException {
         while (n > 0) {
             if (bufPos < bufValid) {
                 long c = Math.min(n, bufValid - bufPos);
                 bufPos += c;
-                filePos += c;
                 n -= c;
             } else {
                 seek(filePos + n);

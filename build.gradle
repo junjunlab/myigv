@@ -182,6 +182,7 @@ dependencies {
 
 
 processResources {
+    inputs.property('appVersion', project.version.toString())
     // Set the current timestamp for release builds; pass in a blank property to enable (i.e. -Ptimestamp="" at CLI)
     if (timestamp == "") {
         timestamp = new Date().format("MM/dd/yyyy hh:mm aa")
@@ -200,6 +201,7 @@ jar {
         attributes(
                 "Permissions": "all-permissions",
                 "Application-Name": "myigv",
+                "Implementation-Version": project.version.toString(),
                 "Built-By": System.getProperty('user.name'),
                 "Main-Class": application.mainClass,
         )
@@ -214,6 +216,8 @@ tasks.withType(Test).configureEach {
     systemProperties.clear()
     systemProperties.putAll( System.getProperties() )
     systemProperties['java.awt.headless'] = 'true'
+    systemProperties['myigv.dir'] = file("$buildDir/test-igv").absolutePath
+    systemProperties['myigv.cache'] = file("$buildDir/test-igv/derived").absolutePath
     systemProperties['make.fail'] = 'false'
     systemProperties['include.longrunning'] = 'false'
     systemProperties['ignore.ioexceptions'] = 'false'
@@ -225,9 +229,12 @@ tasks.withType(Test).configureEach {
 
 tasks.register('createDist', Copy) {
     dependsOn jar
+    from("examples") { include "figure-*.properties"; into "examples" }
+    from("CHANGELOG-1.0.4.md")
     from("web/IGV_64.png")
     from("scripts") {
         include '*.bat'
+        exclude 'run-local.bat'
         include '*.sh'
         include '*.command'
         include 'igv.args'
@@ -264,9 +271,12 @@ tasks.startScripts.enabled = false
 // Create the platform agnostic zip distribution
 tasks.register('createDistZip', Zip) {
     dependsOn createDist
-    archiveFileName = "IGV_${version}.zip"
-    from("${buildDir}/IGV-dist")
-    into "IGV_${version}"
+    archiveFileName = "myigv-${version}.zip"
+    from("${buildDir}/myigv-dist") {
+        include "lib/**", "pack/**", "examples/**", "*.bat", "*.command", "*.sh", "igv.args", "*.txt", "*.md"
+    }
+    from("license.txt")
+    into "myigv-${version}"
 }
 
 // Create a linux distribution for IGV , excluding igvtools.  Basically identical to generic dist without window and mac scripts

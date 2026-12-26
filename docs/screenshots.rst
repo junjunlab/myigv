@@ -61,7 +61,7 @@ Showcase
 
 .. figure:: images/two_tad_menu_v2.png
    :alt: TAD domains multi-selection menu over a Hi-C triangle matrix
-   :width: 70%
+   :width: 45%
 
    The ``TAD domains`` menu over a triangle Hi-C matrix.  See :doc:`hic`.
 
@@ -84,13 +84,15 @@ Getting started and desktop features
    * - ``lin_gene.png``
      - Linear gene models after structure-less ``gene`` container rows are
        skipped; transcript models with exon blocks remain.
-     - :doc:`search`
+     - :doc:`gene_search`
    * - ``zoom_tip.png``
-     - A circular ring sector before a single Ctrl+wheel notch.
+     - A circular ring sector (hg38 chr9 | chr8 ideogram, Mb ticks, two real red
+       interaction arcs from ``hg38_links.bed``) before a single zoom notch
+       toward the cursor.
      - :doc:`view_interactions`
    * - ``zoom_tip_after.png``
-     - The same sector after one notch; the difference is deliberately subtle
-       — the locus under the pointer stays put.
+     - The same sector after one notch toward the cursor; only the chr9 content
+       rescales around the pointer — about 3.5 % of pixels differ.
      - :doc:`view_interactions`
    * - ``group_scale_axis_zoom.png``
      - Genome selector and grouped data tracks with a red zoom annotation; no
@@ -263,7 +265,8 @@ Heatmap and legend
      - The same heatmap after dragging its row — the radial band order follows.
      - :doc:`circular_data_tracks`
    * - ``layers_ring.png``
-     - Multiple circular-only layers stacked with ordinary tracks.
+     - A heatmap layer and two links layers (red and blue) stacked in one
+       circular figure.
      - :doc:`circular_data_tracks`
 
 Labels

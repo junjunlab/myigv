@@ -40,6 +40,7 @@ import org.broad.igv.ui.TrackFilter;
 import org.broad.igv.ui.TrackFilterElement;
 import org.broad.igv.ui.commandbar.GenomeListManager;
 import org.broad.igv.ui.panel.FrameManager;
+import org.broad.igv.ui.panel.CircularProject;
 import org.broad.igv.ui.panel.ReferenceFrame;
 import org.broad.igv.ui.panel.TrackPanel;
 import org.broad.igv.util.FileUtils;
@@ -68,6 +69,7 @@ public class SessionWriter {
     private static int CURRENT_VERSION = 8;
     private File outputFile;
     private Document document;
+    private final Map<Track,String> trackRefs = new IdentityHashMap<>();
 
     /**
      * Save the session as an XML document
@@ -91,23 +93,23 @@ public class SessionWriter {
 
         String xmlString = createXmlFromSession(session, outputFile);
 
-        Writer fileWriter = null;
-        try {
-            fileWriter = new BufferedWriter(new OutputStreamWriter(
-                    new FileOutputStream(outputFile), "UTF8"));
-            fileWriter.write(xmlString);
-        } finally {
-            if (fileWriter != null) {
-                fileWriter.close();
-            }
-        }
+        writeXml(outputFile.toPath(), xmlString);
     }
 
+    public static void writeXml(java.nio.file.Path destination, String xml) throws IOException {
+        if (xml == null || xml.isBlank()) throw new IOException("Empty session XML");
+        var temporary = java.nio.file.Files.createTempFile(destination.toAbsolutePath().getParent(), "session-", ".part");
+        try {
+            java.nio.file.Files.writeString(temporary, xml);
+            org.broad.igv.util.DerivedFiles.publish(temporary, destination);
+        } finally { java.nio.file.Files.deleteIfExists(temporary); }
+    }
 
     public String createXmlFromSession(Session session, File outputFile) throws RuntimeException {
 
         this.session = session;
         this.outputFile = outputFile;
+        trackRefs.clear();
 
         try {
 
@@ -173,6 +175,8 @@ public class SessionWriter {
                 writeHiddenAttributes(session, globalElement, document);
             }
 
+            var pane = IGV.getInstance().getContentPane();
+            if (pane != null) pane.appendCircularSession(globalElement, trackRefs);
             document.appendChild(globalElement);
 
             // Transform document into XML
@@ -381,6 +385,9 @@ public class SessionWriter {
                     element.setAttribute("id", id);
 
                     track.marshalXML(document, element);
+                    // Bind styles to this XML element even when filenames or display names coincide.
+                    String ref = trackRefs.computeIfAbsent(track, ignored -> "track/" + trackRefs.size());
+                    element.setAttribute(CircularProject.TRACK_REF, ref);
 
                     if (track.isNumeric() && track.getDataRange() != null) {
                         Element dataRangeElement = document.createElement(SessionElement.DATA_RANGE);
